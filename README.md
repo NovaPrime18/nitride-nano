@@ -18,6 +18,8 @@ Nitride-nano is an open-source, high-power-density buck/boost converter crammed 
 
 Built around EPC GaN FETs switching at up to 1 MHz and an LT8390A-based controller topology, it accepts either USB-C Power Delivery or high-voltage DC input and delivers up to 240 W from an XT90 output connector.
 
+The software has been vibe-coded in Rust, using mostly DeepSeek-flash models, and GLM-5.3 / GLM-5.3-flash
+
 ---
 
 ## Specifications
