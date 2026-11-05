@@ -25,7 +25,7 @@ const FAILURES_BEFORE_STALE: u8 = 3;
 /// Re-probe period while the device is absent (bus scan is not free).
 const ABSENT_RETRY_MS: u64 = 1_000;
 
-/// Stateful wrapper around one [`Ina228`], polled from the main loop.
+/// Stateful wrapper around one [`Ina228`], polled from `pd_task`.
 pub struct InaSense {
     ina: Ina228,
     present: bool,

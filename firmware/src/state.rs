@@ -141,6 +141,11 @@ pub struct PdControl {
     pub error: PdAutoError,
     /// Set by the UI when the user changes the mode/preset/policy; the PD
     /// manager consumes it and renegotiates once.
+    ///
+    /// Consumed **atomically with the PD task's state snapshot** (cleared while
+    /// the same lock that produced the snapshot is still held), so a confirm
+    /// pressed while a long renegotiation is in flight is seen by the next cycle
+    /// instead of being cleared by the current one.
     pub renegotiate_request: bool,
     /// One-shot "MAX" request: ignore the preset and ask for the highest rail the
     /// source offers (highest EPR PDO when EPR is available, else the highest SPR
@@ -259,7 +264,7 @@ impl Default for SweepState {
 /// Output-side reading from the U12 INA228 on the output-return shunt R96.
 ///
 /// This is the *authoritative* output telemetry when it is live: it measures the
-/// true load current and the output bus voltage at ~10 Hz. The MCU ADC path
+/// true load current and the output bus voltage at ~16 Hz. The MCU ADC path
 /// (`vout_mv` / `iout_ma`) stays in service as the **fast** path because the
 /// supply tick runs at 1 ms and cannot wait for a 50 ms conversion — the
 /// output-switch sequencer, sag detection and the over-current backstop all use
@@ -338,20 +343,19 @@ impl Telemetry {
 }
 
 impl AppState {
-    /// Is the USB-PD side of the board alive?
+    /// Is anything on the USB-PD bus answering?
     ///
-    /// The PD bus (TPS26750 + both INA228s) is powered from the **TPS26750's own
-    /// internal LDO** (`+3V3_LDO`, which also pulls up the MCU-side I2C2 lines),
-    /// so it only exists while a USB-C source supplies VBUS. An **XT90/DC input
-    /// is a fully supported configuration with no PD bus at all** — the board then
-    /// runs with Vin from the ADC divider and the output current from ISMON.
+    /// Historically this meant "USB-C VBUS is present": the PD bus
+    /// (`I2C2`) and its pull-ups were powered from the TPS26750's own internal
+    /// LDO (`+3V3_LDO`), so an XT90/DC feed meant no PD bus at all. On this
+    /// board the pull-ups have been reworked onto the always-on `+3V3`, so the
+    /// bus and **both INA228s answer on an XT90 session too**; only the
+    /// TPS26750 itself stays absent, because it is powered from VBUS.
     ///
-    /// Anything answering on that bus counts as alive, so the state self-heals
-    /// when a USB-C source is attached later (or when the controller finishes
-    /// loading its firmware). "Nothing answers" is treated as "no PD bus": on an
-    /// XT90-only bench that is the normal case, and a genuinely broken powered bus
-    /// looks identical from here — the boot-time pull-up probe and the
-    /// `preflight:` lines are what distinguish those.
+    /// So: this is "the power monitors are usable", not "USB-C is attached".
+    /// Use [`Self::pd_present`] / [`Self::pd_seen`] for the controller, and
+    /// [`Self::pd_bus_alive`] only where the *monitors* are what matters (the
+    /// sequencer's switch verification, the LED's "INA missing" code).
     pub fn pd_bus_alive(&self) -> bool {
         self.pd_present || self.telemetry.ina_ok || self.telemetry.out_ina.ok
     }
@@ -379,7 +383,21 @@ impl Default for Telemetry {
 #[derive(Clone, Copy, Debug)]
 pub struct SupplyState {
     pub mode: SupplyMode,
+    /// The *user's* intent: the output should be on. Only the input/UI path and
+    /// the fault latches clear this. A PD rail change does **not** touch it —
+    /// see [`Self::pd_park`].
     pub enabled: bool,
+    /// The USB-PD path has temporarily parked the output to change the input
+    /// rail (see [`crate::pd::manager::PdManager`]).
+    ///
+    /// Deliberately separate from [`Self::enabled`], because the PD manager runs
+    /// in its own task: a renegotiation can wait up to 1.5 s for the TPS26750
+    /// command register, and an `enabled = false` / `enabled = true` round trip
+    /// over that window would overwrite a BTN2 press that landed in between.
+    /// With this flag the user's intent is never lost: the stage is held off
+    /// while `pd_park` is set and resumes as soon as it clears (and `enabled` is
+    /// still true).
+    pub pd_park: bool,
     pub v_set_mv: u32,
     pub i_set_ma: u32,
     pub fault: Fault,
@@ -415,6 +433,7 @@ impl Default for SupplyState {
             // the sweep/service paths that deliberately park the stage.
             mode: SupplyMode::Cv,
             enabled: false,
+            pd_park: false,
             v_set_mv: 30_000,
             i_set_ma: 5_000,
             fault: Fault::None,
@@ -506,6 +525,14 @@ pub struct AppState {
     /// watchdog. False until the controller first answers, and again after it is
     /// declared lost. Read by the status LED (and available to the UI).
     pub pd_present: bool,
+    /// The TPS26750 has answered at least once since reset.
+    ///
+    /// Needed to tell the two "no controller" cases apart, which used to be
+    /// indistinguishable from the bus alone: an XT90/DC session (the controller
+    /// is powered from USB-C VBUS, so it is absent *by design*) versus a
+    /// controller that was running and dropped off the bus (a real fault).
+    /// Only the second one is worth a `PD CTRL LOST` blink code.
+    pub pd_seen: bool,
     /// Parsed source capabilities from the PD controller (max 7 SPR + 7 EPR PDOs
     /// would overflow the Rx Source Capabilities register; 13 covers what fits).
     pub pd_caps: [SourceCapability; 13],
@@ -529,6 +556,7 @@ impl Default for AppState {
             ui: UiState::default(),
             pd: PdState::NoCable,
             pd_present: false,
+            pd_seen: false,
             pd_caps: [SourceCapability::EMPTY; 13],
             pd_cap_count: 0,
             pd_control: PdControl::default(),

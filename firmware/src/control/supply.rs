@@ -426,7 +426,14 @@ impl SupplyController {
             self.preflight_refused = false;
         }
 
-        let want_on = app.supply.enabled && app.supply.fault == Fault::None;
+        // Two independent "off" requests, deliberately not merged into one flag:
+        // `enabled` is the user's intent (BTN2, fault latches), `pd_park` is the
+        // PD task holding the stage off while it changes the input rail. Keeping
+        // them apart means a rail change can never be mistaken for the user
+        // switching the supply off — and a button press during a renegotiation
+        // can never be overwritten by the re-enable at the end of it.
+        let want_on =
+            app.supply.enabled && !app.supply.pd_park && app.supply.fault == Fault::None;
 
         // Current-limit budget. The output current ceiling is the user setpoint
         // (bounded by the design max) further limited by the *power* available
@@ -480,9 +487,12 @@ impl SupplyController {
                 // sequencer step); a 1 ms lag is irrelevant to a ramp budget.
                 cv_slew_settled: self.cv.code == self.cv_last_target,
                 out_ina_ok: tele.out_ina.ok,
-                // U12 is only expected where the PD bus actually lives (USB-C VBUS
-                // present); an XT90/DC feed has no PD bus by design.
-                out_ina_expected: app.pd_bus_alive(),
+                // U12 is *required* only on a live USB-C side (the controller
+                // answered, now or earlier this power cycle). Both monitors now
+                // answer on an XT90 feed too — the PD bus pull-ups were reworked
+                // onto +3V3 — but an XT90 session must not be blocked by a silent
+                // U12: there the switch is confirmed by output voltage alone.
+                out_ina_expected: app.pd_present || app.pd_seen,
                 out_ina_current_ma: tele.out_ina.current_ma,
                 load_current_ma: i_best_ma,
                 cc_limited,
@@ -988,11 +998,12 @@ impl SupplyController {
         let vout_err = tele.vout_mv as i64 - app.supply.v_set_mv as i64;
         let cv_code = self.cv.code;
         defmt::info!(
-            "supply[ctl]: mode={} stage={} range={:?} en={} fault={} vset={} iset={} cv_code={} map_vout={} trim={} cc_code={} ctrl_mv={} cc_est={}",
+            "supply[ctl]: mode={} stage={} range={:?} en={} pd_park={} fault={} vset={} iset={} cv_code={} map_vout={} trim={} cc_code={} ctrl_mv={} cc_est={}",
             Self::mode_str(app.supply.mode),
             stage.label(),
             range,
             enabled,
+            app.supply.pd_park,
             Self::fault_str(app.supply.fault),
             app.supply.v_set_mv,
             app.supply.i_set_ma,

@@ -28,10 +28,14 @@ preflight: PASS - 8/10 checks, 2 warning(s); converter enable ARMED
 preflight: FAIL - 1/10 checks failed, 2 warning(s). Converter enable BLOCKED ...
 ```
 
-The USB-PD-side checks (input monitor, output monitor, TPS26750) report
-`[ -- ]` **not applicable** — neither pass nor warning — when there is no PD bus
-at all, which is the normal case for an XT90/DC feed (see README, "XT90 / DC
-input parity"). Only a *live* PD bus with a missing device is a warning.
+The USB-PD-side checks report `[ -- ]` **not applicable** — neither pass nor
+warning — when the PD bus has no pull-up power at all, i.e. the reworked
+`+3V3` pull-ups are missing (see README, "XT90 / DC input parity"). On a bus that
+*is* powered, a missing INA228 is a warning, because both monitors should answer
+on USB-C and XT90 alike. The TPS26750 is the exception: it is powered from VBUS,
+so an absent controller on a powered bus is reported as `[ -- ]` too — that is the
+normal XT90 case, and a controller that answers and then drops is caught at
+runtime instead (LED code 8).
 
 A `[FAIL]` latches `Fault::PreflightFailed` (OLED header `SELF-TEST`, LED code
 14) and every enable attempt is refused with a log line saying so. Fix the
@@ -88,16 +92,17 @@ input is self-explanatory.
 
 ## 4. I2C buses
 
-- [ ] **USB-C VBUS must be present for the PD bus.** The MCU-side PD-bus pull-ups
-      (`R31`/`R32`) hang off `+3V3_LDO`, which is the **TPS26750's own internal LDO
-      output** (U4 pad 1) — nothing else generates it. With no USB-C source the TPS
-      is unpowered, that rail is dead, and I2C2 times out on *everything* (the TPS
-      and both INA228s) even on a healthy board. An XT90-only session (logic runs
-      fine off VPP) therefore has no PD bus, no PD negotiation and no INA228s. The
-      firmware logs `boot: PD bus not answering - is USB-C VBUS present?` in that
-      state and falls back to the display signature for the rev3 detect.
+- [ ] **PD-bus pull-ups: on `+3V3`, not `+3V3_LDO`.** The MCU-side I2C2 pull-ups
+      (`R31`/`R32`) originally hung off `+3V3_LDO` (the TPS26750's own internal LDO,
+      U4 pad 1), so the whole bus — TPS *and* both INA228s — was dark without USB-C
+      VBUS. They have been reworked onto the always-on `+3V3`, so **both INA228s now
+      answer on an XT90 session** and only the TPS26750 (VBUS-powered) is absent.
+      Check this first if an XT90 session logs `boot: I2C2 has no pull-up power` or
+      `preflight: [warn] input INA228 (U9) is not answering`; the boot line
+      `boot: bus idle levels: ... PD SCL(PC4) pu=1 pd=1 ...` proves the pull-up is
+      powered, while `pd=0` means it is not.
 - [ ] No bodge needed on rev3: the PD bus is a real I2C2 on **PC4/PA8** and the UI bus a real I2C4 on **PC6/PB7**
-- [ ] **Bus idle levels** in the boot log: `boot: bus idle levels: UI SCL(PC6) pu=1 pd=1 …`. `pd=1` proves the external pull-up is fitted and connected (the MCU's internal 40 kΩ pull-down loses to the 4.7–10 kΩ part); `pu=0` means the line is held low by a device or a solder bridge. The UI bus should show `pd=1` on both lines once +3V3 is up; the PD bus shows `pd=0` legitimately with no USB-C attached.
+- [ ] **Bus idle levels** in the boot log: `boot: bus idle levels: UI SCL(PC6) pu=1 pd=1 …`. `pd=1` proves the external pull-up is fitted and connected (the MCU's internal 40 kΩ pull-down loses to the 4.7–10 kΩ part); `pu=0` means the line is held low by a device or a solder bridge. The UI bus should show `pd=1` on both lines once +3V3 is up, and after the pull-up rework the **PD bus must show `pd=1` as well, with or without USB-C attached**.
 - [ ] **Address scan** in the boot log: `boot: … scan: ACK at 0x3c` etc. It lists every device that answers on each bus, so an OLED strapped to `0x3d` or a dead bus is obvious. A dead bus aborts the scan with a single `aborted …` line instead of stalling.
 - [ ] Scan I2C2: TPS26750 @ 0x21, input INA228 @ 0x40, output INA228 @ **0x44** (U12 straps: pin 1 = `A1` → +3V3, pin 2 = `A0` → GND; the INA228 address table maps that to 0x44 — see the note on `board::INA228_OUT_ADDR`. If U12 answers at 0x41 instead, a pad got crossed — fix the constant, then re-check everything address-dependent)
 - [ ] Scan I2C4: SSD1306 @ 0x3C, CAT24C512 @ 0x50 (bridge JP4/JP5 pads 2–3 for MCU EEPROM access)
@@ -126,7 +131,7 @@ input is self-explanatory.
 - [ ] **`BUTT_1` (PB9)**: the boot log warns `BUTT_1 (PB9) reads low with the button untouched` on a pin that cannot reach a logic high, and the button is then dead (it used to fire once at boot and never again). Confirm with a DMM: with the firmware running the pin should idle at ~3.3 V; ~0.8 V means ≈13 kΩ to ground on the pad (flux, a bridge to pin 46/48, or a damaged ESD structure). Repair the pad, or use the rework in `board::BTN1_ANALOG` — wire the MCU side of `R66` to PA2 (`ADC1_IN3`) and set that constant to `true`; the boot log then prints `BUTT_1 on PA2 (ADC1_IN3, reworked) at … mV` with the thresholds, and every real movement prints `input: btn1 PA2 level …`. A button that is already low at boot is now ignored until it has been seen released once, so a stuck pin can no longer flip the supply mode at power-up
 - [ ] PB1 disable: converter stays off when `enabled=false` (header badge reads `OFF`)
 - [ ] Status LED (PA15/D31): very dim double-pulse **heartbeat** while healthy, and no flicker/stuck-on while the I2C buses are busy (the PWM is hardware, so a bus timeout must not change the brightness)
-- [ ] Force an error and confirm the matching blink code from the table in [README.md](README.md#status-led-pa15) — e.g. hold the TPS26750 off past the boot grace and count 8 flashes (PD CTRL LOST); the code clears when the condition does
+- [ ] Force an error and confirm the matching blink code from the table in [README.md](README.md#status-led-pa15) — e.g. unplug the USB-C source while the firmware is running and count 8 flashes (PD CTRL LOST) — it appears only after the controller has answered once, so a boot on XT90 alone must stay on the heartbeat; the code clears when the condition does
 
 ## 6. Open-loop converter (low power)
 
@@ -257,13 +262,15 @@ Full detail in [README.md](README.md#reflashing-over-usb-c-rev3) and
 - **`SWITCH_EN_READ` (PB14) is now a stub.** U7 (which used to read it) is the
   TMUX1574 range mux on rev3, so the net goes nowhere. Nothing in the firmware
   references it.
-- **`+3V3_LDO` is the TPS26750's internal LDO** (U4 pad 1) and it powers the
-  MCU-side PD-bus pull-ups (`R31`/`R32`), the TPS's own EEPROM-bus pull-ups
-  (`R34`/`R35`), the `+6V6_LDO` charge pump (U5) and the USB SBU switch. It
-  comes up **only with USB-C VBUS present**, so the PD bus is dark on an
-  XT90-only bench. The main `+3V3` (logic, OLED, both INA228 supplies, the
-  UI-bus pull-ups) is a separate LMR16006 buck from VPP via JP13 and needs no
-  USB-C — which is why the MCU runs with the PD bus completely dead.
+- **`+3V3_LDO` is the TPS26750's internal LDO** (U4 pad 1). It powers the TPS's
+  own EEPROM-bus pull-ups (`R34`/`R35`), the `+6V6_LDO` charge pump (U5) and the
+  USB SBU switch, and it comes up **only with USB-C VBUS present**. The MCU-side
+  PD-bus pull-ups (`R31`/`R32`) *used* to hang off it too, which is what made the
+  whole I2C2 bus dark on an XT90-only bench; they have been reworked onto the
+  always-on `+3V3`, so both INA228s and the bus work with no USB-C attached. The
+  main `+3V3` (logic, OLED, both INA228 supplies, the UI-bus pull-ups, and now
+  the PD-bus pull-ups) is a separate LMR16006 buck from VPP via JP13 and needs no
+  USB-C — which is why the MCU, the display and both monitors run on XT90 alone.
 - **LOADEN low isolates, it does not discharge.** The LT8390A turns `TG1`/`TG2`
   off and `BG1`/`BG2` on when `LOADEN` drops — the output caps are *behind* the
   open `TG2` and only bleed through the dividers (~1 V/s). The sequencer knows

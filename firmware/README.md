@@ -102,18 +102,16 @@ detect** so the wrong pairing cannot damage anything:
   probes three signatures. (1) the PD bus (`I2C2` on PC4/PA8) for either INA228
   (U9 @`0x40`, U12 @`0x44`); on rev2 those pins carry no device at all (PC4 is
   unconnected, PA8 is rev2's OLED SCL), so nothing can ACK; five fast retries
-  absorb a slow monitor power-up. (2) if that bus does not answer, the
-  **SSD1306 on the UI bus** (I2C4 PC6/PB7 @`0x3c`); rev2's PC6 has no pull-up,
-  so its UI bus cannot even clock. Signatures 2 and 3 matter because the PD bus
-  is powered by the TPS26750's *own* internal LDO (`+3V3_LDO`, which feeds the
-  MCU-side pull-ups R31/R32): with no USB-C VBUS attached the whole PD bus is
-  dark on a perfectly healthy rev3, and without them an XT90-only bench session
-  would park a good board. (3) the **UI bus simply being pulled up** (`R88`/
-  `R89` present on both lines): rev2 leaves PC6/PB7 unconnected, so this is a
-  static property of the board rather than of a device answering. It is the
-  backstop for (2), because a panel still inside its power-on reset does not ACK
-  and on XT90 that ACK is the only other evidence there is — which is why the
-  display probe is also retried a few times instead of being taken once.
+  absorb a slow monitor power-up. (2) the **SSD1306 on the UI bus** (I2C4
+  PC6/PB7 @`0x3c`), probed on *every* boot with the controller's NOP command
+  (`0x00 0xE3`); rev2's PC6 has no pull-up, so its UI bus cannot even clock.
+  Probing it unconditionally is what makes the self-test's display line — and
+  the `OLED ack=` field — truthful on both USB-C and XT90. (3) the **UI bus
+  simply being pulled up** (`R88`/`R89` present on both lines): rev2 leaves
+  PC6/PB7 unconnected, so this is a static property of the board rather than of a
+  device answering. It is the backstop for (2), because a panel still inside its
+  power-on reset does not ACK; it is no longer gated on the PD bus being dark,
+  since that bus is now powered on XT90 too.
 * **rev3 confirmed** → everything works as documented.
 * **not confirmed** → the firmware never drives `PB1`/`PB2`/`PB3`/`PB6`
   (`parked()` HAL wrappers, pins stay floating inputs), the supply controller
@@ -123,10 +121,11 @@ detect** so the wrong pairing cannot damage anything:
   it cannot supervise. The LED shows code 7 (INA missing) after the boot grace
   period.
 
-Once the board is recognised the OLED task keeps retrying on its own: a panel
-that was slow to come up, or that stops taking frames, is re-initialised (with a
-backoff) and the whole screen is repainted. The display therefore recovers
-without an MCU reset.
+Once the board is recognised the OLED task brings the panel up **once**: it waits
+until the panel ACKs, sends the init sequence a single time, and thereafter only
+repaints. A single failed frame is repaired by a repaint; only three consecutive
+failures (a panel that has really stopped listening) earn one re-init. That is
+why the display no longer blanks and re-flashes on every PD contract change.
 
 The resulting matrix:
 
@@ -136,12 +135,12 @@ The resulting matrix:
 | **rev2 firmware** | full function | chip runs; I2C/OLED/encoder dead; load stays disconnected (`PWR_G` pulldown); converter inert while parked (CTRL at latch-off). **Do not blind-enable**: a button press un-parks the DACs on a converter the old firmware can no longer disable (its disable line, PA11, is rev3's `USB_D_N`), so if `LOADEN` happens to float high the output connector can go live at the old default setpoint (~30 V) — unsupervised |
 
 **Powering:** the logic rail (`+3V3`) is its own buck from the VPP input, so the
-MCU, OLED and both INA228 supply pins run from the XT90/PD input alone. The
-**PD bus**, however, is powered by the TPS26750's internal LDO (`+3V3_LDO` —
-U4 pad 1), which supplies the MCU-side I2C2 pull-ups R31/R32; it only exists
-while USB-C VBUS is present. An XT90-only session therefore has a running UI
-and a dead PD bus (no PD negotiation, no INA228s) — by hardware design, not a
-fault. Attach any USB-C source to bring the PD side up.
+MCU, OLED and both INA228 supply pins run from the XT90/PD input alone. The PD
+bus pull-ups (R31/R32) *used* to sit on the TPS26750's internal LDO
+(`+3V3_LDO`, U4 pad 1) and so only came up with USB-C VBUS; they have since been
+reworked onto the always-on `+3V3`. The bus and **both INA228s are therefore live
+on an XT90 session too** — only the TPS26750 itself still needs USB-C VBUS, so
+USB-PD is what is absent there, not the power monitors.
 
 Two hardware facts make all four cells safe by construction, even with no
 firmware running at all (reset, DFU loader, blank chip):
@@ -279,7 +278,7 @@ long dark pause.
 | 5 | IN OCP | `Fault::InputOverCurrent` |
 | 6 | IN OVP | `Fault::InputOverVoltage` |
 | 7 | INA228 FAULT | a power monitor not answering **while the PD bus is alive** |
-| 8 | PD CTRL LOST | TPS26750 not answering on a live PD bus |
+| 8 | PD CTRL LOST | TPS26750 answered and then dropped (`!pd_present && pd_seen`); never-seen is normal on XT90 |
 | 9 | PD NO RAIL | source caps known, none can serve the request |
 | 10 | EEPROM FAULT | last flash attempt failed |
 | 11 | OUTPUT FAIL | `Fault::OutputNotReached` — conversion never reached the setpoint |
@@ -293,36 +292,37 @@ watchdog that turns the "it delivers 45 W but every current reading says 0 A"
 failure into a latch instead of a silent blind run: it compares the measured
 output power against the *input* INA228 (a different shunt, so it survives the
 fault being detected) and cross-checks U12 against `ISMON`. It needs the input
-monitor, so it is active on a USB-C session only; see `board::SENSE_OPEN_*`. Codes 7–9 describe
-the **USB-PD side** and are only produced when that side is *alive* — the
-TPS26750 and both INA228s are powered from the controller's own LDO, so an
-**XT90/DC input has no PD bus at all** and that is a supported mode, not a fault
-(see below). They are held back for `LED_SUBSYSTEM_GRACE_MS` after boot (the
-chips are probed asynchronously) and can be disabled entirely with
-`LED_SUBSYSTEM_CODES` for a build that does not fit them.
+monitor, so it is active whenever U9 answers — which, after the pull-up rework,
+includes XT90; see `board::SENSE_OPEN_*`. Codes 7–9 describe the **USB-PD side**
+and are only produced when that side is *alive*. The bus now answers on XT90 as
+well, so code 7 means a monitor really is missing, and code 8 is raised only when
+the TPS26750 *was* seen and then dropped (`pd_seen`) — an XT90 session, where the
+controller was never powered, stays quiet. They are held back for
+`LED_SUBSYSTEM_GRACE_MS` after boot (the chips are probed asynchronously) and can
+be disabled entirely with `LED_SUBSYSTEM_CODES` for a build that does not fit
+them.
 
 ### XT90 / DC input parity
 
-The USB-PD side (`TPS26750` + both `INA228`s) hangs off **`+3V3_LDO`, the
-TPS26750's own internal LDO**, which only exists while a USB-C source supplies
-VBUS. With an XT90/DC feed the firmware therefore treats the PD side as
-*absent by design*, not broken:
+Both `INA228`s sit on the PD bus (`I2C2`), whose pull-ups are now on the
+always-on `+3V3`; the TPS26750 is the only part powered from USB-C VBUS. An
+XT90/DC feed is therefore a supported mode in which **USB-PD** is absent, not the
+monitors:
 
-* no LED blink codes 7–9 and no `NO PD` error — the OLED's Iin field reads
-  `XT90`, and the PD screen reads `NO PD BUS`;
-* Vin comes from the ADC divider, output current from `ISMON`;
-* the load-switch verification degrades to the output-voltage check (logged as
-  "confirmed by voltage only"), because `U12` — the only switch-closed evidence —
-  cannot exist in that mode;
-* the PD bus is probed only every ~10 s, purely so attaching a USB-C source later
-  brings the PD side up without a reboot.
+* no USB-PD negotiation and no `NO PD` error — the PD screen reads `NO PD BUS`,
+  and the input is governed by the design limits (`IIN_MAX_MA` / `POWER_MAX_MW`);
+* Vin/Iin/Pin come from U9 and Vout/Iout from U12, exactly as on USB-C; the ADC
+  dividers and `ISMON` remain the fast path for the 1 ms loop;
+* the load-switch verification uses U12's shunt current whenever it answers, and
+  only falls back to the output voltage (logged as "confirmed by voltage only")
+  if it does not — an XT90 enable is never blocked by a silent U12;
+* the PD bus is probed every 60 ms like any other session, so attaching a USB-C
+  source brings USB-PD up without a reboot.
 
-Because both `INA228`s live on that bus, **an XT90-only session has no current or
-voltage monitor** — Vin/Vout come from the resistor dividers. With a USB-C source
-attached the firmware prints `supply: vin divider cross-check` (and a `vout` one
-while `Running`) naming the exact `board::VBUS_SENSE_NUM` / `VOUT_SENSE_NUM` that
-makes the dividers agree with the ±0.05 % monitors, so the ADC path can be
-calibrated once and used on XT90 afterwards (BENCH §3).
+The firmware still prints `supply: vin divider cross-check` (and a `vout` one
+while `Running`) whenever a monitor is available, naming the exact
+`board::VBUS_SENSE_NUM` / `VOUT_SENSE_NUM` that makes the dividers agree with the
+±0.05 % monitors, so the ADC path stays calibrated against them (BENCH §3).
 
 USB-C and XT90 are peers: nothing about the converter path depends on which one
 feeds it. Every change is also logged on

@@ -194,10 +194,23 @@ impl Ssd1306Ui {
         }
     }
 
+    /// Does the panel ACK its address? A NOP-command probe (see
+    /// [`Ssd1306::probe`]) — harmless and non-mutating, so the UI task can wait
+    /// out the panel's power-on reset before spending its one-shot init on it.
+    pub async fn probe(&self, i2c: &mut I2c<'_, Async, Master>) -> bool {
+        self.display.probe(i2c).await
+    }
+
     /// Power-on delay (panel VDD stabilization), then the SSD1306 init sequence.
     pub async fn init(&mut self, i2c: &mut I2c<'_, Async, Master>) -> Result<(), ()> {
         Timer::after(Duration::from_millis(SSD1306_POWER_ON_DELAY_MS)).await;
         self.display.init(i2c).await
+    }
+
+    /// Duration of the last screen flush, in microseconds (bring-up diagnostic;
+    /// see [`Ssd1306::last_flush_us`]).
+    pub fn last_flush_us(&self) -> u32 {
+        self.display.last_flush_us()
     }
 
     /// Force the panel to fully repaint on the next flush.
@@ -324,26 +337,28 @@ impl Ssd1306Ui {
         self.display
             .fill_rect(IN2_VALUE_CLEAR_X, ROW_IN_VALUES, IN2_VALUE_CLEAR_W, 8);
 
-        // The Iin field is measured only by the input INA228, which lives on the
-        // USB-PD side of the board (powered from the TPS26750's own LDO). With an
-        // XT90/DC input there is no PD bus at all, so show the input mode rather
-        // than an error: `NO PD` is reserved for a *live* PD bus with no source
-        // negotiated, and `INA!` for a live bus whose monitor is missing.
-        if !app.pd_bus_alive() {
-            self.display
-                .draw_str(IN2_VALUE_CLEAR_X, ROW_IN_VALUES, "XT90");
+        // The Iin field is measured by the input INA228 (U9) on the PD bus. That
+        // bus now runs from the always-on `+3V3` (the pull-ups were reworked off
+        // the TPS26750's LDO), so **U9 answers on an XT90 session too** — show
+        // its reading whenever it is live, whichever input negotiated. The text
+        // fallbacks are only for a genuinely silent monitor:
+        //   `XT90` — no monitor and no controller (a board without the rework);
+        //   `INA!` — a live bus whose monitor is missing (a real fault);
+        //   `NO PD` — USB-PD is up but no source capabilities were read.
+        if !app.telemetry.ina_ok {
+            self.display.draw_str(
+                IN2_VALUE_CLEAR_X,
+                ROW_IN_VALUES,
+                if app.pd_bus_alive() { "INA!" } else { "XT90" },
+            );
             return;
         }
-        // No source capabilities were read: there is a live PD bus but no source
-        // on it. Say so plainly.
-        if app.pd_control.error == PdAutoError::NoCable {
+        // The controller has never answered: an XT90/DC feed, where there is no
+        // USB-PD to negotiate and the current reading above is the whole story.
+        // With USB-PD up but no source attached, say that instead.
+        if app.pd_seen && app.pd_control.error == PdAutoError::NoCable {
             self.display
                 .draw_str(IN2_VALUE_CLEAR_X, ROW_IN_VALUES, "NO PD");
-            return;
-        }
-        if !app.telemetry.ina_ok {
-            self.display
-                .draw_str(IN2_VALUE_CLEAR_X, ROW_IN_VALUES, "INA!");
             return;
         }
 
@@ -360,8 +375,11 @@ impl Ssd1306Ui {
     /// One bar under each input field, spanning the channel's full range.  The
     /// Iin bar is empty whenever the reading is unavailable.
     fn draw_input_bars(&mut self, app: &AppState) {
-        let iin_ok = app.telemetry.ina_ok && app.pd_control.error != PdAutoError::NoCable;
-        let iin_ma = if iin_ok {
+        // The bar follows the same decision as the Iin field: the monitor is the
+        // only thing that has to be live. Requiring a negotiated contract here
+        // would leave the bar empty on an XT90 session even though U9 is
+        // measuring the input current perfectly well.
+        let iin_ma = if app.telemetry.ina_ok {
             app.telemetry.iin_ma.max(0) as u32
         } else {
             0
@@ -842,7 +860,11 @@ impl Ssd1306Ui {
             PdMode::Manual => "MAN",
         });
 
-        if !app.pd_bus_alive() {
+        // "No USB-PD" is about the *controller*, not the bus: the bus answers on
+        // an XT90 session (both INA228s are live), but the TPS26750 is powered
+        // from VBUS and never appears. Only a controller that was seen and then
+        // dropped is a fault, and that is the LED's job to report.
+        if !app.pd_seen {
             self.display.draw_str(30, 57, "NO PD BUS");
             return;
         }
@@ -1030,15 +1052,10 @@ fn draw_bar(d: &mut Ssd1306, left: u8, right: u8, y: u8, millivalue: u32, range:
 
     // Clear the interior before filling: `draw_line` only ever sets pixels, so
     // a falling reading would otherwise leave the previous, longer bar lit.
-    let mut clear_row = top + 1;
-    while clear_row < bot {
-        let mut cx = left + 1;
-        while cx < right {
-            d.set_pixel(cx, clear_row, false);
-            cx += 1;
-        }
-        clear_row += 1;
-    }
+    // A rectangle fill (not a pixel loop) — this runs for every bar on every
+    // frame, and the byte-wise fill is what makes the composer affordable.
+    let inner_h = bot.saturating_sub(top).saturating_sub(1);
+    d.fill_rect(left + 1, top + 1, inner_w, inner_h);
 
     // Filled portion: proportional to (value − min) / (max − min)
     let span = max_v.saturating_sub(min_v).max(1);
@@ -1046,13 +1063,7 @@ fn draw_bar(d: &mut Ssd1306, left: u8, right: u8, y: u8, millivalue: u32, range:
     let fill_w = ((clamped as u64 * inner_w as u64) / span as u64) as u8;
 
     if fill_w > 0 {
-        let fill_right = left + fill_w; // still ≤ right − 1
-                                        // Fill all interior rows (y+2 … y+5)
-        let mut row = top + 1;
-        while row < bot {
-            d.draw_line(left + 1, row, fill_right, row);
-            row += 1;
-        }
+        d.fill_rect_on(left + 1, top + 1, fill_w, inner_h);
     }
 }
 
@@ -1065,9 +1076,7 @@ fn draw_percent_bar(d: &mut Ssd1306, y: u8, percent: u8) {
 
     let fill_w = ((clamped as u16 * (DISPLAY_W - 2) as u16) / 100) as u8;
     if fill_w > 0 {
-        for row in y + 1..y + 7 {
-            d.draw_line(1, row, fill_w, row);
-        }
+        d.fill_rect_on(1, y + 1, fill_w, 6);
     }
 }
 

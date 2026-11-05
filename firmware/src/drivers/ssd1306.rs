@@ -2,6 +2,7 @@
 
 use embassy_stm32::i2c::{I2c, Master};
 use embassy_stm32::mode::Async;
+use embassy_time::Instant;
 
 const CMD: u8 = 0x00;
 const DATA: u8 = 0x40;
@@ -21,6 +22,13 @@ pub struct Ssd1306 {
     /// Bitmap of pages that have been modified since the last flush.
     /// Bit `n` corresponds to page `n` (rows `[n*8 .. (n+1)*8 - 1]`).
     dirty_pages: u8,
+    /// Duration of the last [`Self::flush_partial`], in microseconds.
+    ///
+    /// Bring-up diagnostic: the display task reports draw time and flush time
+    /// separately when a frame overruns the refresh period, which is the
+    /// difference between "the screen is too expensive to compose" and "the bus
+    /// is slow".
+    last_flush_us: u32,
 }
 
 impl Ssd1306 {
@@ -32,7 +40,19 @@ impl Ssd1306 {
             fb: [0; 1024],
             // All pages start "dirty" so the first flush sends the entire framebuffer.
             dirty_pages: DIRTY_ALL,
+            last_flush_us: 0,
         }
+    }
+
+    /// Does the panel ACK its address?
+    ///
+    /// Sends the SSD1306's own NOP command (`0xE3`, behind the command control
+    /// byte), so it is a complete, harmless transaction: it cannot desync a
+    /// panel's command parser and does not alter any setting. Used to wait out a
+    /// panel's power-on reset *before* the one-shot init sequence, so that
+    /// sequence is never spent on a controller that is not listening yet.
+    pub async fn probe(&self, i2c: &mut I2c<'_, Async, Master>) -> bool {
+        i2c.write(self.addr, &[CMD, 0xE3]).await.is_ok()
     }
 
     /// Send the SSD1306 power-on command sequence and clear the framebuffer.
@@ -83,18 +103,29 @@ impl Ssd1306 {
             return;
         }
         let page = y / 8;
-        self.mark_page_dirty(page);
-
         let idx = (x as usize) + page as usize * 128;
         let bit = 1 << (y % 8);
-        if on {
-            self.fb[idx] |= bit;
+        let updated = if on {
+            self.fb[idx] | bit
         } else {
-            self.fb[idx] &= !bit;
+            self.fb[idx] & !bit
+        };
+        // Only a *changed* pixel dirties its page. The screen composer redraws
+        // every element on every frame, so marking the page for every write (as
+        // this used to) meant the "partial" flush always sent all 1024 bytes —
+        // a full screen every refresh, whether anything had changed or not.
+        // Comparing first makes the dirty bitmap mean what it says: a steady
+        // screen costs no bus traffic at all, and a readout that changes sends
+        // only the pages it touches. That is what leaves headroom for the I2C
+        // bus to carry a faster refresh.
+        if updated != self.fb[idx] {
+            self.fb[idx] = updated;
+            self.mark_page_dirty(page);
         }
     }
 
-    /// Fill a rectangular region with black pixels and mark all affected pages dirty.
+    /// Fill a rectangular region with black pixels, dirtying only the pages
+    /// whose bytes actually changed.
     pub fn fill_rect(&mut self, x: u8, y: u8, w: u8, h: u8) {
         self.fill_rect_value(x, y, w, h, false);
     }
@@ -113,27 +144,92 @@ impl Ssd1306 {
 
     /// Shared rectangle fill. An empty region is a no-op and the span is clipped to
     /// the 128×64 panel.
+    ///
+    /// Works a byte (= one 8-pixel page column) at a time rather than a pixel at
+    /// a time: the composer fills field backgrounds and the selection bar on
+    /// every frame, and on this 16 MHz core the per-pixel version was the single
+    /// most expensive thing the display did.
     fn fill_rect_value(&mut self, x: u8, y: u8, w: u8, h: u8, on: bool) {
         if w == 0 || h == 0 || x >= 128 || y >= 64 {
             return;
         }
         let x_end = (x as u16 + w as u16 - 1).min(127) as u8;
         let y_end = (y as u16 + h as u16 - 1).min(63) as u8;
-        for px in x..=x_end {
-            for py in y..=y_end {
-                self.set_pixel(px, py, on);
+
+        for page in (y / 8)..=(y_end / 8) {
+            let page_top = page as u16 * 8;
+            // Rows of this page covered by the rectangle.
+            let lo = (y as u16).saturating_sub(page_top) as u8; // 0..7
+            let hi = ((y_end as u16).min(page_top + 7) - page_top) as u8; // 0..7
+            let mask = (((1u16 << (hi - lo + 1)) - 1) as u8) << lo;
+            let value = if on { mask } else { 0 };
+
+            let base = page as usize * 128 + x as usize;
+            let end = base + (x_end - x) as usize;
+            let mut dirty = false;
+            for idx in base..=end {
+                let updated = (self.fb[idx] & !mask) | value;
+                if updated != self.fb[idx] {
+                    self.fb[idx] = updated;
+                    dirty = true;
+                }
             }
+            if dirty {
+                self.mark_page_dirty(page);
+            }
+        }
+    }
+
+    /// Write `mask`-selected bits of one page column, marking the page dirty only
+    /// if a bit actually changed.
+    #[inline(always)]
+    fn write_bits(&mut self, x: u8, page: u8, mask: u8, value: u8) {
+        if x >= 128 || page >= NUM_PAGES {
+            return;
+        }
+        let idx = page as usize * 128 + x as usize;
+        let updated = (self.fb[idx] & !mask) | (value & mask);
+        if updated != self.fb[idx] {
+            self.fb[idx] = updated;
+            self.mark_page_dirty(page);
+        }
+    }
+
+    /// Draw one 5×7 glyph column: `bits` holds rows 0..6 (bit 0 = top).
+    ///
+    /// A column spans two pages unless the glyph starts on a page boundary, so
+    /// this writes at most two bytes instead of 7 `set_pixel` calls (which each
+    /// bounds-check, index and re-mark the page).
+    #[inline(always)]
+    fn blit_column(&mut self, x: u8, y: u8, bits: u8) {
+        if y >= 64 {
+            return;
+        }
+        let page = y / 8;
+        let shift = (y % 8) as u16;
+        let bits = (bits & 0x7F) as u16;
+        let mask = 0x7F_u16 << shift;
+        let lo_mask = (mask & 0xFF) as u8;
+        let hi_mask = (mask >> 8) as u8;
+        if lo_mask != 0 {
+            self.write_bits(x, page, lo_mask, (bits << shift) as u8);
+        }
+        if hi_mask != 0 {
+            self.write_bits(x, page + 1, hi_mask, (bits >> (8 - shift)) as u8);
         }
     }
 
     /// Draw one 5×7 glyph with its top-left corner at (`x`, `y`).
     pub fn draw_char(&mut self, x: u8, y: u8, ch: u8) {
-        let glyph = font5x7(ch);
-        for (col, col_bits) in glyph.iter().enumerate() {
-            for row in 0..7u8 {
-                let on = (col_bits >> row) & 1 != 0;
-                self.set_pixel(x + col as u8, y + row, on);
+        if y >= 64 {
+            return;
+        }
+        for (col, col_bits) in font5x7(ch).iter().enumerate() {
+            let cx = x as u16 + col as u16;
+            if cx >= 128 {
+                break;
             }
+            self.blit_column(cx as u8, y, *col_bits);
         }
     }
 
@@ -153,12 +249,17 @@ impl Ssd1306 {
     /// readable text *inside* a filled (selected) box, where normal ON-pixel
     /// glyphs would be invisible against the white fill.
     pub fn draw_char_inverted(&mut self, x: u8, y: u8, ch: u8) {
-        let glyph = font5x7(ch);
-        for (col, col_bits) in glyph.iter().enumerate() {
-            for row in 0..7u8 {
-                let on = (col_bits >> row) & 1 != 0;
-                self.set_pixel(x + col as u8, y + row, !on);
+        if y >= 64 {
+            return;
+        }
+        for (col, col_bits) in font5x7(ch).iter().enumerate() {
+            let cx = x as u16 + col as u16;
+            if cx >= 128 {
+                break;
             }
+            // `draw_char` writes the glyph bits; the inverted variant writes the
+            // complement, so every on/off pixel is still written.
+            self.blit_column(cx as u8, y, !*col_bits);
         }
     }
 
@@ -208,6 +309,18 @@ impl Ssd1306 {
     /// flushing, all dirty bits are cleared — subsequent draws will only
     /// re-send pages they actually modified.
     pub async fn flush_partial(&mut self, i2c: &mut I2c<'_, Async, Master>) -> Result<(), ()> {
+        let started = Instant::now();
+        let result = self.flush_dirty_pages(i2c).await;
+        self.last_flush_us = started.elapsed().as_micros() as u32;
+        result
+    }
+
+    /// Duration of the last [`Self::flush_partial`], in microseconds.
+    pub fn last_flush_us(&self) -> u32 {
+        self.last_flush_us
+    }
+
+    async fn flush_dirty_pages(&mut self, i2c: &mut I2c<'_, Async, Master>) -> Result<(), ()> {
         let mut page = 0u8;
         while page < NUM_PAGES {
             if self.dirty_pages & (1 << page) != 0 {

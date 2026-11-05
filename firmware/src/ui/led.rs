@@ -25,7 +25,7 @@
 //! | 5   | IN OCP       | `Fault::InputOverCurrent`                 |
 //! | 6   | IN OVP       | `Fault::InputOverVoltage`                 |
 //! | 7   | INA228 FAULT | either INA228 not answering             |
-//! | 8   | PD CTRL LOST | `!pd_present`                             |
+//! | 8   | PD CTRL LOST | `!pd_present && pd_seen`                  |
 //! | 9   | PD NO RAIL   | `pd_control.error == PdAutoError::NoRail` |
 //! | 10  | EEPROM FAULT | EEPROM workflow error                     |
 //! | 11  | OUTPUT FAIL  | `Fault::OutputNotReached` (rev3)          |
@@ -125,17 +125,18 @@ impl LedStatus {
         }
 
         if subsystems_ready {
-            // Only complain about the USB-PD side when it is *alive*: the
-            // TPS26750 and both INA228s are powered from the controller's own
-            // LDO, so with an XT90/DC input there is no PD bus at all — that is a
-            // supported configuration, not a fault, and it must not turn the
-            // status LED into an alarm. Codes 7–9 therefore mean "the PD side is
-            // up but a device on it is missing or unhappy".
+            // Codes 7–9 mean "the PD side is up but a device on it is missing or
+            // unhappy". The *bus* being alive is no longer the same thing as
+            // USB-C being attached: the pull-ups now sit on +3V3, so both INA228s
+            // answer on an XT90 feed while the TPS26750 (powered from VBUS) does
+            // not. A never-seen controller is therefore the normal XT90 case, not
+            // a fault — only one that answered earlier and then dropped is
+            // reported (`pd_seen`).
             if app.pd_bus_alive() {
                 if !app.telemetry.ina_ok || !app.telemetry.out_ina.ok {
                     return LedStatus::InaMissing;
                 }
-                if !app.pd_present {
+                if !app.pd_present && app.pd_seen {
                     return LedStatus::PdControllerLost;
                 }
                 if app.pd_control.error == PdAutoError::NoRail {

@@ -46,9 +46,11 @@ pub struct Preflight {
     pub warned: u8,
     pub failed: u8,
     pub skipped: u8,
-    /// True when the USB-PD side is powered (USB-C VBUS present). When false the
-    /// PD controller and both INA228s are simply absent by design and their
-    /// checks report "not applicable" instead of warnings.
+    /// True when the PD bus (I2C2) can clock at all — i.e. its pull-ups are
+    /// powered. After the board rework those pull-ups sit on the always-on
+    /// `+3V3`, so this is true on a USB-C *and* an XT90 session; it no longer
+    /// implies USB-C VBUS. It only decides whether an absent device is a warning
+    /// (bus should have answered) or "not applicable".
     pd_bus_powered: bool,
 }
 
@@ -209,7 +211,7 @@ impl Preflight {
                 "preflight: [ ok ] input INA228 (U9) present - input over-current/over-voltage backstop active"
             ),
             Verdict::Skip => defmt::info!(
-                "preflight: [ -- ] input monitor n/a: no PD bus (XT90/DC input mode - the TPS26750's +3V3_LDO is off, so U9 is unreachable). Input current is NOT software-monitored in this mode; its over-current is left to the source's own limit and the hardware"
+                "preflight: [ -- ] input monitor n/a: the PD bus (I2C2) has no pull-up power, so U9 cannot answer. Input current is NOT software-monitored in this mode; its over-current is left to the source's own limit and the hardware. (After the +3V3 pull-up rework this should not happen - check R31/R32)"
             ),
             _ => defmt::warn!(
                 "preflight: [warn] input INA228 (U9) is not answering on a powered PD bus - check its joints and address straps (0x40); the input over-current/over-voltage backstop is inactive"
@@ -234,32 +236,36 @@ impl Preflight {
                 "preflight: [ ok ] output INA228 (U12) present - load-switch closure can be verified"
             ),
             Verdict::Skip => defmt::info!(
-                "preflight: [ -- ] output monitor n/a: no PD bus (XT90/DC input mode). Displayed output current falls back to ISMON, and the load switch is confirmed by output voltage alone instead of by U12's shunt current"
+                "preflight: [ -- ] output monitor n/a: the PD bus (I2C2) has no pull-up power, so U12 cannot answer. Displayed output current falls back to ISMON, and the load switch is confirmed by output voltage alone instead of by U12's shunt current. (After the +3V3 pull-up rework this should not happen - check R31/R32)"
             ),
             _ => defmt::warn!(
-                "preflight: [warn] output INA228 (U12) is not answering - an enable will run the ramp but the sequencer will refuse to close the load switch (OUTPUT_SWITCH_REQUIRE_INA), so the load stays disconnected"
+                "preflight: [warn] output INA228 (U12) is not answering on a powered PD bus (0x44) - check its joints and straps. On USB-C the sequencer will refuse to close the load switch (OUTPUT_SWITCH_REQUIRE_INA); on XT90 it still enables and confirms the switch by voltage alone"
             ),
         }
     }
 
     /// TPS26750 USB-PD controller presence. Purely informational: an XT90/DC
     /// feed is a legitimate bench input.
+    ///
+    /// An absent controller is **not** a warning, even though the PD bus itself
+    /// answers (`pd_bus_powered`): that flag now only says the I2C2 pull-ups are
+    /// powered, which is the always-on `+3V3` after the board rework. The
+    /// TPS26750 is powered from USB-C VBUS, so "bus up, controller silent" is
+    /// exactly the healthy XT90 case and indistinguishable at boot from a
+    /// controller that failed — the runtime watchdog (`pd_seen` in
+    /// [`crate::state::AppState`], LED code 8) catches a controller that answers
+    /// and then drops.
     pub fn pd_controller(&mut self, present: bool) {
         let v = if present {
             Verdict::Pass
-        } else if self.pd_bus_powered {
-            Verdict::Warn
         } else {
             Verdict::Skip
         };
         self.tally(v);
         match v {
             Verdict::Pass => defmt::info!("preflight: [ ok ] TPS26750 USB-PD controller present"),
-            Verdict::Skip => defmt::info!(
-                "preflight: [ -- ] USB-PD n/a: no PD bus (XT90/DC input mode) - XT90 is a first-class input, input voltage comes from the ADC divider. Attach a USB-C source any time to bring the PD side up"
-            ),
-            _ => defmt::warn!(
-                "preflight: [warn] TPS26750 is not answering on a powered PD bus - check the controller's joints and its EEPROM image (JP4/JP5 bridged, BENCH §4)"
+            _ => defmt::info!(
+                "preflight: [ -- ] no TPS26750 answering - USB-C VBUS not attached (XT90/DC input, a first-class mode: the INA228s stay in use and only USB-PD is unavailable) or the controller is dead. Attach a USB-C source any time to bring USB-PD up; a controller that answers and then drops is reported at runtime (LED code 8)"
             ),
         }
     }

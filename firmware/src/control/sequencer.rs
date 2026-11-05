@@ -158,15 +158,17 @@ pub struct Inputs {
     /// slew (up to ~1 s out of the parked code) is not charged against the
     /// converter's ramp budget.
     pub cv_slew_settled: bool,
-    /// Is U12 *expected* to be there in this input mode?
+    /// Is U12 *required* in this input mode?
     ///
-    /// The output monitor lives on the PD bus, which is powered from the
-    /// TPS26750's own LDO and therefore only exists while a USB-C source is
-    /// attached. On an XT90/DC feed the monitor is structurally absent, so the
-    /// INA-based half of [`Self::verify_switch`]'s evidence does not apply and
-    /// the switch is confirmed by the output voltage alone (logged). On a
-    /// *live* PD bus a missing U12 is a real fault and the load switch is not
-    /// closed.
+    /// True while the USB-C side is live (the TPS26750 answered at some point
+    /// this power cycle): there a missing U12 is a real fault and the load switch
+    /// is not closed. False on an XT90/DC feed, where the controller — and with
+    /// it USB-PD — is absent by design.
+    ///
+    /// Note this is *not* "does U12 exist": since the PD-bus pull-ups were
+    /// reworked onto `+3V3`, both monitors answer on an XT90 feed as well, and
+    /// their readings are used whenever they are available (`out_ina_ok`). This
+    /// flag only decides whether their absence may block an enable.
     pub out_ina_expected: bool,
     /// Load current reported by the output INA228.
     pub out_ina_current_ma: i32,
@@ -454,7 +456,7 @@ impl Sequencer {
                 } else if self.elapsed_ms(now) >= board::OUTPUT_SWITCH_SETTLE_MS {
                     // Re-check every tick instead of deciding on the one sample
                     // taken at the settle boundary: the first post-`PWR_G`
-                    // U12 sample can be read late (100 ms poll, ~50 ms
+                    // U12 sample can be read late (60 ms poll, ~50 ms
                     // conversion, 2 s poll back-off), the load can sag the
                     // output on inrush, and a load with its own soft-start can
                     // take a moment to draw current. See
@@ -462,13 +464,18 @@ impl Sequencer {
                     // passes on the first attempt.
                     match self.verify_switch(&inp, now) {
                         Ok(()) => {
-                            if !inp.out_ina_expected {
-                                // No output monitor in this input mode (XT90/DC):
-                                // the PD bus that hosts U12 is structurally
-                                // absent, so the switch is confirmed by the
-                                // output voltage alone.
+                            if !inp.out_ina_ok {
+                                // U12 is silent. On a live USB-C side this is
+                                // only reached when the platform does not require
+                                // it (`OUTPUT_SWITCH_REQUIRE_INA`); on XT90 the
+                                // monitor is optional by design.
                                 defmt::info!(
-                                    "output: load switch confirmed by voltage only - no output INA228 in this input mode (XT90/DC), so current confirmation is unavailable"
+                                    "output: load switch confirmed by voltage only - output INA228 (U12) is not answering ({})",
+                                    if inp.out_ina_expected {
+                                        "USB-C side live, board::OUTPUT_SWITCH_REQUIRE_INA = false"
+                                    } else {
+                                        "XT90/DC input"
+                                    }
                                 );
                                 defmt::info!(
                                     "output: switch closed and verified after {} ms (voltage only): vout={} mV vset={} mV",
@@ -654,16 +661,17 @@ impl Sequencer {
         if !Self::voltage_reached(inp) && !self.cc_sustained(inp, now) {
             return Err(SwitchCheck::Collapsed);
         }
-        if !inp.out_ina_expected {
-            // No output monitor in this input mode (XT90/DC): the PD bus that
-            // hosts U12 is structurally absent, so the switch is confirmed by the
-            // output voltage alone. The load still never connects above the
-            // setpoint — `voltage_reached` above and the pre-switch hold in
+        if !inp.out_ina_ok {
+            // U12 is silent. On a live USB-C side that is a real fault and the
+            // switch stays open (`OUTPUT_SWITCH_REQUIRE_INA`). On an XT90/DC feed
+            // an enable must not be blocked by it, so the verdict is the voltage
+            // check above alone — the load still never connects above the
+            // setpoint, because `voltage_reached` and the pre-switch hold in
             // `Stage::Ramping` cover that.
+            if inp.out_ina_expected && board::OUTPUT_SWITCH_REQUIRE_INA {
+                return Err(SwitchCheck::InaMissing);
+            }
             return Ok(());
-        }
-        if board::OUTPUT_SWITCH_REQUIRE_INA && !inp.out_ina_ok {
-            return Err(SwitchCheck::InaMissing);
         }
         if board::OUTPUT_SWITCH_REQUIRE_LOAD
             && inp.out_ina_current_ma.unsigned_abs() < board::OUTPUT_SWITCH_MIN_MA

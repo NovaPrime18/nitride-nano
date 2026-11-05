@@ -1,15 +1,18 @@
 //! nitride-nano — USB-PD bench power supply firmware (STM32G474, Embassy).
 //!
 //! Structure: this entry point owns all peripherals and runs the cooperative
-//! main loop (input → ADC → sweep/supply tick → PD poll → EEPROM step). A single
-//! Embassy task (`ui_task`) renders the OLED. Shared state flows through the
-//! `APP_STATE` mutex and the two I2C bus mutexes in [`nitride_firmware::runtime`];
-//! the lock order (APP_STATE before either bus, never both buses) documented
-//! there is load-bearing.
+//! main loop (input → ADC → sweep/supply tick → EEPROM step). Three Embassy
+//! tasks run alongside it: `ui_task` renders the OLED (initialising the panel
+//! exactly once), `pd_task` owns the USB-PD policy and both INA228 monitors, and
+//! `led_task` drives the status LED. Shared state flows through the `APP_STATE`
+//! mutex and the two I2C bus mutexes in [`nitride_firmware::runtime`]; the lock
+//! order (APP_STATE before either bus, never both buses) documented there is
+//! load-bearing.
 //!
 //! Timing contract (do not change without re-tuning the control loop):
-//! input 5 ms, ADC 2 ms, supply tick 1 ms, PD/INA228 100 ms, EEPROM step every
-//! pass, plus a 100 µs yield at the bottom of the loop.
+//! input 5 ms, ADC 2 ms, supply tick 1 ms, PD/INA228 60 ms (in `pd_task`, so a
+//! contract change can no longer delay these ticks), EEPROM step every pass,
+//! plus a 100 µs yield at the bottom of the loop.
 //!
 //! Reflashing on rev3 is over USB-C, using the STM32G474's built-in ROM USB DFU
 //! bootloader on PA11/PA12. It is entered by a **hardware strap** — hold BOOT0
@@ -65,11 +68,12 @@ use nitride_firmware::hal::high_gain::HighGain;
 use nitride_firmware::hal::load_enable::LoadEnable;
 use nitride_firmware::hal::output_switch::OutputSwitch;
 use nitride_firmware::pd::manager::PdManager;
+use nitride_firmware::pd::task::pd_task;
 use nitride_firmware::preflight::Preflight;
 use nitride_firmware::runtime::{APP_STATE, I2C_PD_BUS, I2C_UI_BUS};
 use nitride_firmware::sense::adc_sense::{AdcSense, TelemetryFilter};
 use nitride_firmware::sense::ina_sense::InaSense;
-use nitride_firmware::state::{AppState, EepromUiSnapshot, Fault, MenuScreen, OutInaTelemetry};
+use nitride_firmware::state::{AppState, EepromUiSnapshot, Fault, MenuScreen};
 use nitride_firmware::ui::input::{AnalogButton, InputEvent, InputHandler};
 use nitride_firmware::ui::led::led_task;
 use nitride_firmware::ui::menu::apply_input;
@@ -178,7 +182,19 @@ async fn main(spawner: Spawner) {
     config.rcc.mux.adc345sel = mux::Adcsel::SYS;
 
     let p = embassy_stm32::init(config);
-    defmt::info!("boot: clocks up");
+    // Report the *actual* configured clock tree once. The default embassy config
+    // for this part is HSI with no PLL, i.e. 16 MHz — every ms/Hz constant in the
+    // firmware is time-based, so this is what determines how much CPU a display
+    // frame or a control tick can spend.
+    {
+        let c = embassy_stm32::rcc::clocks(&p.RCC);
+        defmt::info!(
+            "boot: clocks up: hclk={} Hz pclk1={} Hz pclk2={} Hz",
+            c.hclk1.to_hertz().map(|h| h.0).unwrap_or(0),
+            c.pclk1.to_hertz().map(|h| h.0).unwrap_or(0),
+            c.pclk2.to_hertz().map(|h| h.0).unwrap_or(0)
+        );
+    }
 
     // VREF+ is hard-tied to +3V3 on this board, so the ADC/DAC reference is the
     // 3.3 V rail and the internal VREFBUF must NOT drive the pin. Leave VREFBUF
@@ -313,7 +329,7 @@ async fn main(spawner: Spawner) {
     // Carries the leftover quadrature counts between polls so a detent split
     // across two 5 ms windows still produces exactly one `EncTurn` event.
     let mut enc_accum: i32 = 0;
-    let mut pd_irq = ExtiInput::new(p.PB13, p.EXTI13, Pull::Up);
+    let pd_irq = ExtiInput::new(p.PB13, p.EXTI13, Pull::Up);
 
     // Status LED: D31 on PA15 (TIM2_CH1). Driven as hardware PWM so the pattern
     // engine in `ui::led` can dim the healthy heartbeat precisely and keep it
@@ -332,16 +348,19 @@ async fn main(spawner: Spawner) {
     // I2C configs are per-bus because the two buses need opposite timeout
     // behaviour.
     //
-    // embassy's I2C waits in a *blocking* spin loop (`wait_af`/`wait_rxne`/...
-    // call `timeout.check()`), AND its async DMA path wraps the transfer in that
-    // same deadline. So a long timeout on a dead bus freezes the executor, while
-    // a short timeout on the UI bus aborts OLED transactions that were simply
-    // unlucky enough to be in flight while the main loop was blocked polling the
-    // PD bus — which truncates `flush_partial` and leaves whole GDDRAM pages
-    // unwritten (random speckle).
+    // embassy's I2C driver waits for the address phase and the stop condition in
+    // a *blocking* spin loop (`wait_af`/`wait_tc` call `timeout.check()`), and
+    // that deadline wraps the whole transfer even on the DMA path. So a long
+    // timeout on a dead bus freezes the executor for that long, while a short
+    // timeout on the UI bus can abort an OLED transaction that was merely
+    // delayed: `pd_task`'s transactions block the executor for their own duration
+    // (short, but a busy bus stretches them), and a truncated `flush_partial`
+    // leaves whole GDDRAM pages unwritten (random speckle). The UI bus is only
+    // ever driven by the UI task and the EEPROM workflow, so 250 ms is cheap
+    // insurance and a healthy bus never reaches it.
     //
     // UI bus (I2C4, OLED/EEPROM): generous. A healthy transfer is <1 ms; this
-    // only has to outlast the main loop's worst-case PD poll.
+    // only has to outlast the worst-case PD task transaction.
     let mut i2c_ui_config = I2cConfig::default();
     i2c_ui_config.frequency = embassy_stm32::time::Hertz::khz(400);
     i2c_ui_config.timeout = Duration::from_millis(250);
@@ -429,8 +448,8 @@ async fn main(spawner: Spawner) {
     let mut sense = AdcSense::new();
     let mut input = InputHandler::new();
     let mut tele_filter = TelemetryFilter::new();
-    let mut pd_mgr = PdManager::new();
-    let mut tps = Tps26750::new(board::TPS26750_ADDR);
+    let pd_mgr = PdManager::new();
+    let tps = Tps26750::new(board::TPS26750_ADDR);
     let mut ina_in = InaSense::new(board::INA228_IN_ADDR, board::INA228_IN_SHUNT_MOHM);
     // The output monitor carries the one-time DMM cross-check factor: its
     // VBUS is what the CV servo regulates against and what the calibration
@@ -499,11 +518,13 @@ async fn main(spawner: Spawner) {
     // A few fast retries absorb a slow power-up of the monitors; the ordinary
     // 1 s absent-retry cadence would turn a single boot-time glitch into a
     // misdetect.
-    // The PD bus only exists while a USB-C source supplies VBUS (its pull-ups
-    // hang off the TPS26750's own `+3V3_LDO`), so probe it only when the
-    // idle-level check proved the pull-ups are powered. Skipping otherwise saves
-    // ~45 ms of boot and, more importantly, eight pointless timeout warnings on
-    // every XT90-only session — XT90 is a supported input, not a fault.
+    // The PD bus pull-ups used to hang off the TPS26750's own `+3V3_LDO`, so the
+    // bus only powered up with USB-C VBUS attached. On this board they have been
+    // reworked onto the always-on `+3V3`: the bus and **both INA228s now work on
+    // an XT90 session too**, and only the TPS26750 (VBUS-powered) stays absent.
+    // The idle-level probe is still the right gate — it asks "can this bus clock
+    // at all", not "is USB-C attached" — and it is what tells a cut pull-up from
+    // a silent device.
     let pd_bus_powered = pd_scl_pd || pd_sda_pd;
     let mut ina_detected = false;
     if pd_bus_powered {
@@ -524,73 +545,78 @@ async fn main(spawner: Spawner) {
         }
     } else {
         defmt::info!(
-            "boot: no PD bus (I2C2 pull-ups unpowered) - XT90/DC input mode; skipping the PD-bus probes. Attach a USB-C source to bring the TPS26750 and both INA228s up"
+            "boot: I2C2 has no pull-up power - the TPS26750 and both INA228s cannot answer. Input current/voltage then fall back to the ADC dividers and ISMON. The pull-ups (R31/R32) must sit on +3V3 for the monitors to work on XT90 too; attach a USB-C source to power them through the original +3V3_LDO net"
         );
     }
 
-    // Signature 2, only when the PD bus could not answer. The write is 0x00 —
-    // the SSD1306's (reset-value) lower-column command, harmless; only the ACK
-    // matters. On a rev2 board this costs the UI-bus timeout once at boot.
+    // Signature 2: does the **SSD1306 answer on the UI bus** (I2C4 PC6/PB7,
+    // 0x3C)? Probed on *every* boot, not only when the PD bus was silent: the
+    // panel is the one device whose presence the self-test also reports, and
+    // skipping the probe whenever an INA228 answered is why a perfectly healthy
+    // USB-C session used to log `OLED ack=false` and a "no SSD1306 - the UI is
+    // unavailable" warning 60 ms before the panel's own init succeeded.
     //
-    // On an **XT90-only session this probe is the only rev3 signature there
-    // is**, and a panel that is still inside its own power-on reset answers
-    // nothing while it is coming up. A single unlucky sample therefore used to
-    // park a perfectly healthy board — no power path *and* no UI task, i.e. a
-    // permanently dark OLED with a working LED until the user pressed reset and
-    // gave the panel a second chance. That is the "OLED only comes up on USB-C"
-    // report: with USB-C attached the five INA228 probe rounds above take long
-    // enough that the panel is always ready by the time this runs.
+    // The write is `0x00 0xE3` — command control byte, then the SSD1306's NOP.
+    // A complete, harmless command (no half-parameter command left dangling on a
+    // panel that was mid-transaction), so it is safe on every device sharing the
+    // bus and costs one I2C transaction. Only the ACK matters.
     //
-    // So retry, but only on a bus that has pull-ups: there a retry is cheap and
-    // meaningful, while a bus with no pull-ups cannot answer at all (rev2 leaves
-    // PC6/PB7 unconnected), which turns five timeouts into one.
+    // On an XT90 session this probe is the rev3 evidence when the monitors are
+    // dead, and a panel still inside its power-on reset answers nothing while it
+    // is coming up. A single unlucky sample used to park a perfectly healthy
+    // board — no power path *and* no UI task — so retry, but only on a bus with
+    // pull-ups: there a retry is cheap and meaningful, while a bus with no
+    // pull-ups cannot answer at all (rev2 leaves PC6/PB7 unconnected), which
+    // turns five timeouts into one.
+    const SSD1306_NOP_PROBE: [u8; 2] = [0x00, 0xE3];
     let ui_bus_pulled_up = ui_scl_pd || ui_sda_pd;
     let probe_tries: u8 = if ui_bus_pulled_up { 5 } else { 1 };
     let mut oled_ack = false;
-    if !ina_detected {
-        for attempt in 0..probe_tries {
-            let mut i2c = ui_bus.lock().await;
-            let res = i2c.write(board::SSD1306_ADDR, &[0x00]).await;
-            drop(i2c);
-            match res {
-                Ok(()) => {
-                    if attempt > 0 {
-                        defmt::info!(
-                            "boot: OLED answered on attempt {}/{} - the panel was still in power-on reset at first contact",
-                            attempt + 1,
-                            probe_tries
-                        );
-                    }
-                    oled_ack = true;
-                    break;
+    for attempt in 0..probe_tries {
+        let mut i2c = ui_bus.lock().await;
+        let res = i2c.write(board::SSD1306_ADDR, &SSD1306_NOP_PROBE).await;
+        drop(i2c);
+        match res {
+            Ok(()) => {
+                if attempt > 0 {
+                    defmt::info!(
+                        "boot: OLED answered on attempt {}/{} - the panel was still in power-on reset at first contact",
+                        attempt + 1,
+                        probe_tries
+                    );
                 }
-                Err(e) => {
-                    if attempt + 1 == probe_tries {
-                        defmt::info!(
-                            "boot: no OLED at 0x{:02x} on the UI bus ({}, {} attempt(s))",
-                            board::SSD1306_ADDR,
-                            nitride_firmware::drivers::i2c_error_label(e),
-                            probe_tries
-                        );
-                    }
-                }
+                oled_ack = true;
+                break;
             }
-            if attempt + 1 < probe_tries {
-                Timer::after(Duration::from_millis(10)).await;
+            Err(e) => {
+                if attempt + 1 == probe_tries {
+                    defmt::info!(
+                        "boot: no OLED at 0x{:02x} on the UI bus ({}, {} attempt(s))",
+                        board::SSD1306_ADDR,
+                        nitride_firmware::drivers::i2c_error_label(e),
+                        probe_tries
+                    );
+                }
             }
         }
+        if attempt + 1 < probe_tries {
+            Timer::after(Duration::from_millis(10)).await;
+        }
     }
-    // Signature 3 (XT90 only): the rev3 UI bus is fitted and pulled up (`R88`/
-    // `R89` to the always-on `+3V3`) whether or not a display is plugged in,
-    // while rev2 leaves those two pins unconnected — the rev2 netlist has a net
-    // literally named `unconnected-(U2-PC6-Pad29)`, with no pull-up to beat the
-    // ~40 kΩ internal pull-down. That makes this a *static* signature, so unlike
-    // the ACK above it cannot lose a race against a cold panel. It is only
-    // consulted when the PD bus is unpowered; with USB-C present the INA228s
-    // already answer and this is redundant. Both lines must show their pull-up:
-    // this decision is what allows `PB6` to be driven, and one noisy floating pin
-    // must never be enough for that.
-    let rev3 = ina_detected || oled_ack || (ui_scl_pd && ui_sda_pd && !pd_bus_powered);
+    // Signature 3: the rev3 UI bus is fitted and pulled up (`R88`/`R89` to the
+    // always-on `+3V3`) whether or not a display is plugged in, while rev2 leaves
+    // those two pins unconnected — the rev2 netlist has a net literally named
+    // `unconnected-(U2-PC6-Pad29)`, with no pull-up to beat the ~40 kΩ internal
+    // pull-down. That makes this a *static* signature, so unlike the ACK above it
+    // cannot lose a race against a cold panel. Both lines must show their
+    // pull-up: this decision is what allows `PB6` to be driven, and one noisy
+    // floating pin must never be enough for that.
+    //
+    // Deliberately not gated on the PD bus being dark any more: since the pull-up
+    // rework the I2C2 bus is powered on an XT90 session too, so "PD bus powered"
+    // no longer means "USB-C attached" and gating on it would drop this backstop
+    // in exactly the session that needs it (monitors dead *and* panel cold).
+    let rev3 = ina_detected || oled_ack || (ui_scl_pd && ui_sda_pd);
 
     // One boot-time reading of the encoder switch, so the bench can see both ends
     // of the detection window before pressing anything: released should read
@@ -644,7 +670,12 @@ async fn main(spawner: Spawner) {
     }
     if pd_bus_powered && !ina_detected {
         defmt::warn!(
-            "boot: PD bus is powered but nothing answered - check the TPS26750/INA228 joints and the I2C2 lines (PC4/PA8)"
+            "boot: I2C2 is pulled up but neither INA228 answered - check the U9/U12 joints and the I2C2 lines (PC4/PA8). Without them, input current/voltage fall back to the ADC dividers and ISMON, which is not how this board is meant to run"
+        );
+    }
+    if ina_detected && !oled_ack {
+        defmt::info!(
+            "boot: INA228s are up without the display answering yet - normal on an XT90 session while the panel is still in its power-on reset, and on USB-C too; the UI task probes it before its one-shot init"
         );
     }
     // Address scans: list what actually answers on each bus. Diagnostic only —
@@ -906,21 +937,29 @@ async fn main(spawner: Spawner) {
     }
 
     spawner.spawn(led_task(app_state, led_ch)).unwrap();
-    // The OLED task owns OLED *initialisation* and re-probing, so it runs
-    // whenever the board is recognised: `rev3` already covers the case where
-    // only the OLED answered (an INA-less or USB-C-less bench session) and the
-    // case where the XT90 UI-bus signature fired without the display answering
-    // — the panel then gets its retries here instead of a dead board. On a board
-    // that matched no signature it is not spawned, which keeps a rev2 from being
-    // stalled by per-transaction timeouts on a bus it cannot answer.
+    // The OLED task owns OLED *initialisation* (exactly once, see `ui::task`), so
+    // it runs whenever the board is recognised: `rev3` already covers the case
+    // where only the OLED answered (an INA-less or USB-C-less bench session) and
+    // the case where the XT90 UI-bus signature fired without the display
+    // answering — the panel then gets its probe retries here instead of a dead
+    // board. On a board that matched no signature it is not spawned, which keeps
+    // a rev2 from being stalled by per-transaction timeouts on a bus it cannot
+    // answer.
     if rev3 {
         spawner.spawn(ui_task(app_state, ui_bus)).unwrap();
     }
 
+    // USB-PD policy and both INA228s run in their own task, so a contract change
+    // can never stall the 1 ms control loop (or the display) again. The devices
+    // are moved in here after the boot probes above, which is why the self-test
+    // and the board-detect still saw them.
+    spawner
+        .spawn(pd_task(app_state, pd_bus, tps, pd_mgr, ina_in, ina_out, pd_irq))
+        .unwrap();
+
     let mut t_adc = Instant::now();
     let mut t_supply = Instant::now();
     let mut t_input = Instant::now();
-    let mut t_pd = Instant::now();
     // Bring-up ISMON diagnostic cadence (see the `isense:` log below).
     let mut t_isense_log = Instant::now();
     // Last raw button/encoder-switch levels, for the edge-triggered `input:`
@@ -933,22 +972,10 @@ async fn main(spawner: Spawner) {
     let mut enc_last_logged_mv = enc_boot_mv;
     // Same bookkeeping for `BUTT_1` on its optional analog path.
     let mut btn1_last_logged_mv = btn1_boot_mv;
-    // Last raw ADC reading of the input divider, kept separately because the
-    // input monitor overwrites `telemetry.vin_mv` with its own (better) value
-    // whenever it is available. The divider cross-check below compares the two.
-    let mut adc_vin_mv: u32 = 0;
     // Last logged cross-check ratios (percent); 0 = not logged yet. The lines are
     // edge-triggered so a steady bench session does not repeat them.
     let mut xchk_vin_pct: u32 = 0;
     let mut xchk_vout_pct: u32 = 0;
-    // PD poll period. Backed off to a slow retry while the bus is not answering;
-    // with no PD bus at all (XT90/DC input) start slow so the boot log stays
-    // clean, then keep a 10 s self-heal probe in the loop above.
-    let mut pd_period = if pd_bus_powered {
-        Duration::from_millis(board::INA228_POLL_MS)
-    } else {
-        Duration::from_secs(10)
-    };
 
     loop {
         let now = Instant::now();
@@ -1079,7 +1106,9 @@ async fn main(spawner: Spawner) {
             let prev_ina_temp = app.telemetry.ina_temp_c;
             let prev_ina_ok = app.telemetry.ina_ok;
             let prev_out_ina = app.telemetry.out_ina;
-            adc_vin_mv = raw.vin_mv;
+            // Raw ADC reading of the input divider, compared against the input
+            // monitor below (the monitor overwrites `telemetry.vin_mv`).
+            let adc_vin_mv = raw.vin_mv;
             let mut filtered = tele_filter.filter(raw);
             filtered.iin_ma = prev_iin;
             filtered.pin_mw = prev_pin;
@@ -1122,6 +1151,58 @@ async fn main(spawner: Spawner) {
                     app.telemetry.out_ina.ok,
                     app.supply.cc_range
                 );
+
+                // -----------------------------------------------------------
+                // Divider cross-checks (bring-up diagnostics)
+                // -----------------------------------------------------------
+                // Whenever a monitor is available it is a transfer reference for
+                // the resistor dividers, and these lines turn a divider
+                // disagreement into a number plus the exact constant to set.
+                // They used to run inline in the PD poll; they are pure reads of
+                // the published telemetry, so they live here now that the PD bus
+                // has its own task.
+                if app.telemetry.ina_ok && adc_vin_mv > 1_000 {
+                    let ina_vin = app.telemetry.vin_mv;
+                    if ina_vin > 1_000 {
+                        let pct = (adc_vin_mv as u64 * 100 / ina_vin as u64) as u32;
+                        if xchk_vin_pct == 0 || pct.abs_diff(xchk_vin_pct) >= 5 {
+                            xchk_vin_pct = pct;
+                            let corrected = (board::VBUS_SENSE_NUM as u64 * ina_vin as u64
+                                / adc_vin_mv as u64) as u32;
+                            defmt::info!(
+                                "supply: vin divider cross-check: adc={} mV vs input monitor={} mV (adc reads {}% of it) -> for the ADC to agree set board::VBUS_SENSE_NUM = {} mV",
+                                adc_vin_mv,
+                                ina_vin,
+                                pct,
+                                corrected
+                            );
+                        }
+                    }
+                }
+                // Vsense_REG_OUT sits on the converter side of Q5 and U12's VBUS
+                // on the connector side, so the two only measure the same node
+                // with the load switch closed.
+                if app.telemetry.out_ina.ok
+                    && app.supply.stage == Stage::Running
+                    && app.telemetry.vout_mv > 2_000
+                {
+                    let ina_vout = app.telemetry.out_ina.bus_mv;
+                    if ina_vout > 2_000 {
+                        let pct = (app.telemetry.vout_mv as u64 * 100 / ina_vout as u64) as u32;
+                        if xchk_vout_pct == 0 || pct.abs_diff(xchk_vout_pct) >= 5 {
+                            xchk_vout_pct = pct;
+                            let corrected = (board::VOUT_SENSE_NUM as u64 * ina_vout as u64
+                                / app.telemetry.vout_mv as u64) as u32;
+                            defmt::info!(
+                                "supply: vout divider cross-check: adc={} mV vs output monitor={} mV (adc reads {}% of it) -> for the ADC to agree set board::VOUT_SENSE_NUM = {} mV",
+                                app.telemetry.vout_mv,
+                                ina_vout,
+                                pct,
+                                corrected
+                            );
+                        }
+                    }
+                }
             }
         }
 
@@ -1140,135 +1221,6 @@ async fn main(spawner: Spawner) {
                 &mut pwr_g,
                 &mut high_gain,
             );
-        }
-
-        if now.duration_since(t_pd) >= pd_period {
-            t_pd = now;
-            let pd_started = Instant::now();
-            let mut app = app_state.lock().await;
-            let mut i2c = pd_bus.lock().await;
-            pd_mgr.poll(&mut tps, &mut i2c, &mut app, &mut pd_irq).await;
-            if pd_mgr.has_pending_request() {
-                // Park the output (DACs + converter enable) before the input
-                // rail is renegotiated.
-                supply.tick(
-                &mut app,
-                &mut dac_cv,
-                &mut dac_cc,
-                &mut conv_en,
-                &mut load_en,
-                &mut pwr_g,
-                &mut high_gain,
-            );
-            }
-            pd_mgr.negotiate(&mut tps, &mut i2c, &app).await;
-
-            // Input monitor U9: bus voltage, input current/power, die temp.
-            match ina_in.poll(&mut i2c).await {
-                Some(r) => {
-                    app.telemetry.vin_mv = r.bus_mv;
-                    app.telemetry.iin_ma = r.current_ma;
-                    app.telemetry.pin_mw = r.power_mw;
-                    app.telemetry.ina_temp_c = r.die_temp_c;
-                    app.telemetry.ina_ok = true;
-                }
-                None => {
-                    if !ina_in.is_present() {
-                        app.telemetry.ina_ok = false;
-                        app.telemetry.iin_ma = 0;
-                        app.telemetry.pin_mw = 0;
-                    }
-                }
-            }
-
-            // Output monitor U12: the load current and the output bus voltage.
-            // Authoritative for display (see `Telemetry::display_*`) and the only
-            // evidence that the output switch closed; the ADC stays the fast path
-            // the supply tick and the sequencer read.
-            match ina_out.poll(&mut i2c).await {
-                Some(r) => {
-                    app.telemetry.out_ina = OutInaTelemetry {
-                        bus_mv: r.bus_mv,
-                        current_ma: r.current_ma,
-                        power_mw: r.power_mw,
-                        die_temp_c: r.die_temp_c,
-                        ok: true,
-                    };
-                }
-                None => {
-                    if !ina_out.is_present() {
-                        app.telemetry.out_ina.ok = false;
-                    }
-                }
-            }
-
-            // ---------------------------------------------------------------
-            // Divider cross-checks (bring-up diagnostics)
-            // ---------------------------------------------------------------
-            // An XT90/DC session has no PD-side monitor, so its Vin and Vout come
-            // from resistor dividers. Whenever the monitors *are* available they
-            // are a transfer reference for those dividers, and these lines turn a
-            // divider disagreement into a number plus the exact constant to set.
-            if app.telemetry.ina_ok && adc_vin_mv > 1_000 {
-                let ina_vin = app.telemetry.vin_mv;
-                if ina_vin > 1_000 {
-                    let pct = (adc_vin_mv as u64 * 100 / ina_vin as u64) as u32;
-                    if xchk_vin_pct == 0 || pct.abs_diff(xchk_vin_pct) >= 5 {
-                        xchk_vin_pct = pct;
-                        let corrected = (board::VBUS_SENSE_NUM as u64 * ina_vin as u64
-                            / adc_vin_mv as u64) as u32;
-                        defmt::info!(
-                            "supply: vin divider cross-check: adc={} mV vs input monitor={} mV (adc reads {}% of it) -> for the ADC to agree set board::VBUS_SENSE_NUM = {} mV",
-                            adc_vin_mv,
-                            ina_vin,
-                            pct,
-                            corrected
-                        );
-                    }
-                }
-            }
-            // Vsense_REG_OUT sits on the converter side of Q5 and U12's VBUS on
-            // the connector side, so the two only measure the same node with the
-            // load switch closed.
-            if app.telemetry.out_ina.ok
-                && app.supply.stage == Stage::Running
-                && app.telemetry.vout_mv > 2_000
-            {
-                let ina_vout = app.telemetry.out_ina.bus_mv;
-                if ina_vout > 2_000 {
-                    let pct = (app.telemetry.vout_mv as u64 * 100 / ina_vout as u64) as u32;
-                    if xchk_vout_pct == 0 || pct.abs_diff(xchk_vout_pct) >= 5 {
-                        xchk_vout_pct = pct;
-                        let corrected = (board::VOUT_SENSE_NUM as u64 * ina_vout as u64
-                            / app.telemetry.vout_mv as u64) as u32;
-                        defmt::info!(
-                            "supply: vout divider cross-check: adc={} mV vs output monitor={} mV (adc reads {}% of it) -> for the ADC to agree set board::VOUT_SENSE_NUM = {} mV",
-                            app.telemetry.vout_mv,
-                            ina_vout,
-                            pct,
-                            corrected
-                        );
-                    }
-                }
-            }
-
-            // embassy's I2C driver waits for events in a blocking spin loop, so a
-            // bus that does not answer blocks the whole executor (including
-            // `ui_task`) for the per-transaction timeout. A healthy poll takes a
-            // few ms; a timing-out one costs ~2 x the I2C timeout. Back off hard
-            // when that happens so a missing PD controller cannot starve the UI.
-            let pd_took = Instant::now().duration_since(pd_started);
-            let pd_bus_up = app.pd_bus_alive();
-            pd_period = if !pd_bus_up {
-                // No PD bus (XT90/DC input): poll rarely, purely so a USB-C
-                // source attached later is noticed. Keeps the log and the bus
-                // quiet on a perfectly healthy XT90 session.
-                Duration::from_secs(10)
-            } else if pd_took > Duration::from_millis(30) {
-                Duration::from_secs(2)
-            } else {
-                Duration::from_millis(board::INA228_POLL_MS)
-            };
         }
 
         {

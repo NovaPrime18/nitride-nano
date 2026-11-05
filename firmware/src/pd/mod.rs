@@ -3,3 +3,4 @@
 
 pub mod auto_track;
 pub mod manager;
+pub mod task;

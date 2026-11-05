@@ -10,7 +10,7 @@
 use embassy_stm32::exti::ExtiInput;
 use embassy_stm32::i2c::{I2c, Master};
 use embassy_stm32::mode::Async;
-use embassy_time::{Duration, Instant, Timer};
+use embassy_time::{Duration, Instant};
 
 use crate::board;
 use crate::drivers::tps26750::{
@@ -75,7 +75,7 @@ enum EprExitStep {
     Requesting5v,
 }
 
-/// Stateful wrapper around the TPS26750 driver, polled from the main loop.
+/// Stateful wrapper around the TPS26750 driver, polled from `pd_task`.
 pub struct PdManager {
     /// TPS26750 presence, tracked by the watchdog in [`Self::poll`]. While false
     /// no bus traffic is issued to the controller.
@@ -218,10 +218,17 @@ impl PdManager {
         }
     }
 
-    /// True when [`Self::negotiate`] has work queued (used by the main loop to
-    /// decide whether an extra supply tick is needed).
+    /// True when [`Self::negotiate`] has work queued.
     pub fn has_pending_request(&self) -> bool {
         self.pending.is_some()
+    }
+
+    /// True while the TPS26750 is answering (the presence watchdog's verdict).
+    ///
+    /// The PD task uses this — together with the two INA228 presence flags — to
+    /// pick its polling cadence.
+    pub fn is_present(&self) -> bool {
+        self.present
     }
 
     /// Plan one polling step.
@@ -233,6 +240,11 @@ impl PdManager {
     /// 3. Decide the desired rail (manual preset or auto-tracked). When the
     ///    rail must change, park the output and queue the request.
     /// 4. Mirror the active contract into the supply's input caps.
+    ///
+    /// Called from `pd_task` with a *snapshot* of [`AppState`], never with the
+    /// shared mutex held: the capability fetch and the presence probe are I2C
+    /// transactions, some of which can wait a long time (the TPS command register
+    /// poll is up to 1.5 s). The caller publishes the owned subset afterwards.
     pub async fn poll(
         &mut self,
         tps: &mut Tps26750,
@@ -303,6 +315,7 @@ impl PdManager {
                     // A fresh controller invalidates any cached capabilities and
                     // re-arms the capability fetch / contract mirror.
                     app.pd_cap_count = 0;
+                    app.pd_seen = true;
                     self.epr_unavailable = false;
                     self.epr_seen = false;
                     self.present = true;
@@ -581,11 +594,14 @@ impl PdManager {
             if let Some(ch) = choice {
                 if board::AUTO_TRACK_DISABLE_DURING_SWITCH
                     && app.supply.enabled
+                    && !app.supply.pd_park
                     && app.supply.fault == Fault::None
                 {
-                    // The main loop runs a supply tick before `negotiate`, so
-                    // the DACs are parked and the converter disabled first.
-                    app.supply.enabled = false;
+                    // `pd_park` (not `enabled`) so the user's on/off intent
+                    // survives the rail change. The PD task publishes this flag
+                    // and waits for the 1 ms control loop to walk the sequencer
+                    // into `Disabling` before it issues the request.
+                    app.supply.pd_park = true;
                     self.reenable_output = true;
                 }
                 self.pending = Some(ch);
@@ -744,17 +760,16 @@ impl PdManager {
         }
 
         // Safety net: never leave the output parked forever if the source
-        // refuses to confirm the new contract.
+        // refuses to confirm the new contract. Runs regardless of `present`, so
+        // a controller that disappears mid-renegotiation cannot strand the park.
         if self.pending.is_none()
             && self.reenable_output
             && now.duration_since(self.last_renegotiate)
                 >= Duration::from_millis(SWITCH_REENABLE_TIMEOUT_MS)
         {
-            app.supply.enabled = true;
+            app.supply.pd_park = false;
             self.reenable_output = false;
         }
-
-        let _ = Timer::after(Duration::from_millis(1)).await;
     }
 
     /// Issue the request queued by [`Self::poll`] and trigger renegotiation.
@@ -1197,7 +1212,10 @@ impl PdManager {
             || now.duration_since(self.last_renegotiate)
                 >= Duration::from_millis(SWITCH_REENABLE_TIMEOUT_MS)
         {
-            app.supply.enabled = true;
+            // Clears only the PD park: the user's `enabled` intent is untouched,
+            // so an output the user switched off during the renegotiation stays
+            // off.
+            app.supply.pd_park = false;
             self.reenable_output = false;
         }
     }

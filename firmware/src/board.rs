@@ -276,10 +276,12 @@ pub const IOUT_TRIP_MARGIN_PCT: u32 = 115;
 /// current. At 30 V out this is ~150 mA of load, well above the converter's own
 /// quiescent draw (~1–2 W), so a genuinely light load can never trip it.
 ///
-/// The watchdog needs an independent power measurement, which on this board is
-/// the input INA228 (U9) — so it is active on a USB-C session only. On an
-/// XT90/DC feed the PD bus (and with it both INA228s) is structurally absent and
-/// there is nothing to cross-check against, so the watchdog is inert there.
+/// The watchdog needs an independent power measurement, which is the input
+/// INA228 (U9). Both monitors sit on the PD bus (`I2C2`), whose pull-ups now hang
+/// off the always-on `+3V3` after the rework, so **U9 answers on an XT90 session
+/// as well** and this watchdog is active for every input. It is only inert when
+/// the monitors really are absent (an unreworked board, or a dead U9), which is
+/// what `telemetry.ina_ok` reports.
 pub const SENSE_OPEN_MIN_PIN_MW: i32 = 5_000;
 
 /// The measured output power must be at least this percentage of the input
@@ -294,7 +296,7 @@ pub const SENSE_OPEN_U12_MIN_MA: u32 = 200;
 
 /// How long the implausible condition must persist before
 /// [`Fault::SenseOpen`] latches. Long enough to ride out a load's own
-/// soft-start and the INA228/U12 sample latency (~50 ms conversion, 100 ms
+/// soft-start and the INA228/U12 sample latency (~50 ms conversion, 60 ms
 /// poll); short enough to stop the stage before it can deliver much energy blind.
 pub const SENSE_OPEN_CONFIRM_MS: u64 = 1_500;
 
@@ -614,7 +616,8 @@ pub const INA228_MAX_CURRENT_MA: u32 = IOUT_MAX_MA;
 /// CONFIG: ADCRANGE = 0 (±163.84 mV), shunt temperature compensation off.
 pub const INA228_CONFIG: u16 = 0x0000;
 /// ADC_CONFIG: MODE = 0xF (continuous bus + shunt + temperature), 1052 µs per
-/// conversion, AVG = 16 → ~50 ms per full update. Sample it every 100 ms.
+/// conversion, VTCT/VSHCT/VBUSCT = 5h, AVG = 16 → ~50 ms per full update
+/// (`16 × 3 × 1052 µs`). Sample it every [`INA228_POLL_MS`].
 pub const INA228_ADC_CONFIG: u16 = 0xFB6A;
 /// `SHUNT_CAL = 13107.2e6 × CURRENT_LSB × R_shunt` with
 /// `CURRENT_LSB = 20 A / 2^19 = 38.147 µA`. At 2 mΩ that is 1000 for both
@@ -815,11 +818,11 @@ pub const OUTPUT_SWITCH_SETTLE_MS: u64 = 250;
 /// all, and therefore the only mode that applies the current evidence. Four
 /// effects can make that one sample read "not closed" while `Q5` closes fine:
 ///
-/// * **Sample latency.** U12 is polled from the PD loop at
-///   [`INA228_POLL_MS`] (100 ms) and each conversion averages 16 samples
-///   (~50 ms), so the first sample *taken after* `PWR_G` moves can be read up
-///   to ~150 ms late; if a bus transaction is slow the loop backs off to 2 s,
-///   and the stale sample then reports the pre-switch 0 A.
+/// * **Sample latency.** U12 is polled by the PD task every
+///   [`INA228_POLL_MS`] and each conversion averages 16 samples (~50 ms), so the
+///   first sample *taken after* `PWR_G` moves can be read up to ~110 ms late; if
+///   a bus transaction is slow the task backs off to 2 s, and the stale sample
+///   then reports the pre-switch 0 A.
 /// * **Load inrush.** Closing `Q5` into a load's input capacitance sags
 ///   `Vsense_REG_OUT`; a snapshot taken inside that sag looks like a
 ///   "collapsed output" even though it recovers in a few ms.
@@ -886,11 +889,13 @@ pub const OUTPUT_SWITCH_REQUIRE_LOAD: bool = false;
 /// Require the output INA228 to be answering at the end of the switch-on window.
 /// Set false on a board with U12 unpopulated.
 ///
-/// This is automatically inapplicable when the whole PD bus is absent — an
-/// XT90/DC feed has no USB-C VBUS, so the TPS26750's LDO is off and U12 cannot
-/// exist. The sequencer then confirms the load switch from the output voltage
-/// alone and logs that current confirmation is unavailable. On a *live* PD bus
-/// a missing U12 is still treated as a fault.
+/// Only enforced where the USB-C side is live (the TPS26750 has answered this
+/// power cycle). On an XT90/DC feed an enable must not be blocked by a silent
+/// U12: the sequencer then confirms the load switch from the output voltage alone
+/// and logs that current confirmation is unavailable. Note that U12 *is* normally
+/// present on XT90 now (the PD-bus pull-ups were reworked onto `+3V3`), and its
+/// reading is used whenever it answers — it is only the *requirement* that is
+/// dropped there.
 pub const OUTPUT_SWITCH_REQUIRE_INA: bool = true;
 
 // ---------------------------------------------------------------------------
@@ -990,13 +995,25 @@ pub const ENC_DOUBLE_CLICK_MS: u64 = 350;
 /// dividing by 4 made the knob half-speed). Raw counts are divided by this so
 /// every screen receives one event per detent.
 pub const ENCODER_COUNTS_PER_DETENT: i32 = 2;
-pub const UI_REFRESH_MS: u64 = 80;
+/// OLED refresh period.
+///
+/// Matched to [`INA228_POLL_MS`]: the screen's most interesting numbers come from
+/// the two INA228s, and a frame that arrives faster than the monitors update just
+/// redraws the same sample. `set_pixel` only dirties a page when a pixel actually
+/// changes, so a faster frame costs bus traffic only if the display content
+/// changed with it.
+pub const UI_REFRESH_MS: u64 = 60;
 pub const INPUT_POLL_MS: u64 = 5;
 pub const SUPPLY_TICK_MS: u64 = 1;
 pub const ADC_SAMPLE_MS: u64 = 2;
-/// INA228 refresh period. Must be longer than the chip's ~50 ms conversion
-/// cycle (ADC_CONFIG above) or reads return overlapping samples.
-pub const INA228_POLL_MS: u64 = 100;
+/// INA228 refresh period.
+///
+/// The chip's own update period is ~50 ms (`ADC_CONFIG` above: three 1052 µs
+/// conversions at AVG = 16), so this is the shortest poll that still gets a fresh
+/// conversion each time — one new sample per [`UI_REFRESH_MS`] frame. Polling
+/// faster would only re-read the same registers; polling slower (it used to be
+/// 100 ms) makes the displayed values step visibly slower than the screen.
+pub const INA228_POLL_MS: u64 = 60;
 
 /// Read `PB1`/`PB2`/`PB3`/`PB6` back from the GPIO **input** register — the actual
 /// pin level, not the output latch — so a shorted or unsoldered gate-drive line
