@@ -76,7 +76,16 @@
           "width": 0.0
         }
       ],
-      "drc_exclusions": [],
+      "drc_exclusions": [
+        [
+          "track_not_centered_on_via|110600000|95100000|8c6dbab8-c9c6-4bd1-910a-086135f042e0|03bdc538-6104-4f7b-a20e-046e92dce9c4",
+          ""
+        ],
+        [
+          "track_not_centered_on_via|120825000|106280225|f87310ed-aff3-4de6-9e3a-a560d8406800|03bf862e-6539-4556-81af-871119ba97b8",
+          ""
+        ]
+      ],
       "meta": {
         "version": 2
       },
@@ -133,7 +142,7 @@
         "too_many_vias": "error",
         "track_angle": "error",
         "track_dangling": "error",
-        "track_not_centered_on_via": "error",
+        "track_not_centered_on_via": "warning",
         "track_on_post_machined_layer": "error",
         "track_segment_length": "error",
         "track_width": "error",

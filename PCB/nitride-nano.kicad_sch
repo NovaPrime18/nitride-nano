@@ -1711,6 +1711,12 @@
 		(uuid "03a46d97-dd57-41ef-b894-64b967e8671a")
 	)
 	(junction
+		(at 384.81 119.38)
+		(diameter 0)
+		(color 0 0 0 0)
+		(uuid "15f1b435-e19e-43db-8c94-faffbaccaa11")
+	)
+	(junction
 		(at 100.33 86.36)
 		(diameter 0)
 		(color 0 0 0 0)
@@ -1844,6 +1850,16 @@
 	)
 	(wire
 		(pts
+			(xy 372.11 143.51) (xy 384.81 143.51)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "10dc0950-3a1b-42c7-a4a1-91367e51dbe8")
+	)
+	(wire
+		(pts
 			(xy 292.1 129.54) (xy 306.07 129.54)
 		)
 		(stroke
@@ -1854,23 +1870,23 @@
 	)
 	(wire
 		(pts
-			(xy 365.76 119.38) (xy 388.62 119.38)
+			(xy 384.81 119.38) (xy 388.62 119.38)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "16b2f15e-4afe-4474-9044-1232ebc52af8")
+	)
+	(wire
+		(pts
+			(xy 365.76 119.38) (xy 384.81 119.38)
 		)
 		(stroke
 			(width 0)
 			(type default)
 		)
 		(uuid "1b33bd8e-0c30-4445-939d-4c2b293808f7")
-	)
-	(wire
-		(pts
-			(xy 372.11 139.7) (xy 372.11 142.24)
-		)
-		(stroke
-			(width 0)
-			(type default)
-		)
-		(uuid "1b645d3f-332c-4595-aea6-6707299fe222")
 	)
 	(wire
 		(pts
@@ -2784,6 +2800,16 @@
 	)
 	(wire
 		(pts
+			(xy 372.11 143.51) (xy 372.11 139.7)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "f6303f48-3b34-42a3-a08f-7854ac5832ae")
+	)
+	(wire
+		(pts
 			(xy 168.91 187.96) (xy 219.71 187.96)
 		)
 		(stroke
@@ -2831,6 +2857,16 @@
 			(type default)
 		)
 		(uuid "fc8fd013-9bad-4e1a-826b-fabe5886fb7c")
+	)
+	(wire
+		(pts
+			(xy 384.81 143.51) (xy 384.81 119.38)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "fdd02869-1d12-4902-811d-dbf16613eeab")
 	)
 	(wire
 		(pts
@@ -2930,7 +2966,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C2906861"
+		(property "LCSC" "C25744"
 			(at 130.81 91.4401 0)
 			(hide yes)
 			(show_name no)
@@ -4355,82 +4391,6 @@
 			(project "nitride-nano"
 				(path "/aaad0350-e7db-44d5-b7ef-99e6416f6948"
 					(reference "F1")
-					(unit 1)
-				)
-			)
-		)
-	)
-	(symbol
-		(lib_id "power:GND")
-		(at 372.11 142.24 0)
-		(mirror y)
-		(unit 1)
-		(body_style 1)
-		(exclude_from_sim no)
-		(in_bom yes)
-		(on_board yes)
-		(in_pos_files yes)
-		(dnp no)
-		(uuid "b530e40f-9800-4128-a56c-06590103f49b")
-		(property "Reference" "#PWR0142"
-			(at 372.11 142.24 0)
-			(hide yes)
-			(show_name no)
-			(do_not_autoplace no)
-			(effects
-				(font
-					(size 1.27 1.27)
-				)
-			)
-		)
-		(property "Value" "GND"
-			(at 372.11 148.59 0)
-			(hide yes)
-			(show_name no)
-			(do_not_autoplace no)
-			(effects
-				(font
-					(size 1.27 1.27)
-				)
-			)
-		)
-		(property "Footprint" ""
-			(at 372.11 142.24 0)
-			(show_name no)
-			(do_not_autoplace no)
-			(effects
-				(font
-					(size 1.27 1.27)
-				)
-			)
-		)
-		(property "Datasheet" ""
-			(at 372.11 142.24 0)
-			(show_name no)
-			(do_not_autoplace no)
-			(effects
-				(font
-					(size 1.27 1.27)
-				)
-			)
-		)
-		(property "Description" ""
-			(at 372.11 142.24 0)
-			(show_name no)
-			(do_not_autoplace no)
-			(effects
-				(font
-					(size 1.27 1.27)
-				)
-			)
-		)
-		(pin "1"
-			(uuid "2d5ff85b-8f2f-47bb-be61-5cf9eb70feec")
-		)
-		(instances
-			(project "nitride-nano"
-				(path "/aaad0350-e7db-44d5-b7ef-99e6416f6948"
-					(reference "#PWR0142")
 					(unit 1)
 				)
 			)

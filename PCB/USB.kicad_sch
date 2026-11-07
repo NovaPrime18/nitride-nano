@@ -8414,7 +8414,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C138003"
+		(property "LCSC" "C25779"
 			(at 273.05 152.4 0)
 			(hide yes)
 			(show_name no)
@@ -8839,7 +8839,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C2906861"
+		(property "LCSC" "C25744"
 			(at 303.53 201.9301 0)
 			(hide yes)
 			(show_name no)
@@ -8933,7 +8933,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C2906861"
+		(property "LCSC" "C25744"
 			(at 251.46 62.2301 0)
 			(hide yes)
 			(show_name no)

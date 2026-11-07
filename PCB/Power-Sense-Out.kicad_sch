@@ -2778,7 +2778,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C106235"
+		(property "LCSC" "C11702"
 			(at 91.186 162.052 0)
 			(hide yes)
 			(show_name no)
@@ -3003,7 +3003,7 @@
 				(justify left bottom)
 			)
 		)
-		(property "Value" "27R 1%"
+		(property "Value" "33R 1%"
 			(at 91.44 75.565 0)
 			(show_name no)
 			(do_not_autoplace no)
@@ -3047,7 +3047,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C138021"
+		(property "LCSC" "C25105"
 			(at 90.17 73.66 0)
 			(hide yes)
 			(show_name no)
@@ -3193,7 +3193,7 @@
 				(justify left bottom)
 			)
 		)
-		(property "Value" "27R 1%"
+		(property "Value" "33R 1%"
 			(at 93.98 170.815 0)
 			(show_name no)
 			(do_not_autoplace no)
@@ -3237,7 +3237,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C138021"
+		(property "LCSC" "C25105"
 			(at 95.25 168.91 0)
 			(hide yes)
 			(show_name no)
@@ -3610,7 +3610,7 @@
 				(justify left bottom)
 			)
 		)
-		(property "Value" "100n X7R 100V"
+		(property "Value" "100nF"
 			(at 128.27 83.82 0)
 			(show_name no)
 			(do_not_autoplace no)
@@ -3654,7 +3654,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C15725"
+		(property "LCSC" "C14663"
 			(at 125.73 82.55 0)
 			(hide yes)
 			(show_name no)
@@ -4193,7 +4193,7 @@
 				(justify left bottom)
 			)
 		)
-		(property "Value" "27R 1%"
+		(property "Value" "33R 1%"
 			(at 111.76 75.565 0)
 			(show_name no)
 			(do_not_autoplace no)
@@ -4237,7 +4237,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C138021"
+		(property "LCSC" "C25105"
 			(at 110.49 73.66 0)
 			(hide yes)
 			(show_name no)

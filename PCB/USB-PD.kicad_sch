@@ -9324,7 +9324,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C105871"
+		(property "LCSC" "C25900"
 			(at 68.58 102.87 0)
 			(hide yes)
 			(show_name no)
@@ -9547,7 +9547,7 @@
 				(justify left bottom)
 			)
 		)
-		(property "Value" "AO3404A"
+		(property "Value" "AO3400A"
 			(at 271.78 123.19 0)
 			(show_name no)
 			(do_not_autoplace no)
@@ -9591,7 +9591,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C30010"
+		(property "LCSC" "C20917"
 			(at 266.7 120.65 0)
 			(hide yes)
 			(show_name no)
@@ -10218,7 +10218,7 @@
 				(justify left bottom)
 			)
 		)
-		(property "Value" "10u X7R 63V"
+		(property "Value" "10uF"
 			(at 145.564 62.096 0)
 			(show_name no)
 			(do_not_autoplace no)
@@ -10262,7 +10262,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C437568"
+		(property "LCSC" "C5156756"
 			(at 143.51 64.77 0)
 			(hide yes)
 			(show_name no)
@@ -11062,7 +11062,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C60491"
+		(property "LCSC" "C25741"
 			(at 270.764 107.696 0)
 			(hide yes)
 			(show_name no)
@@ -11200,7 +11200,7 @@
 				(justify left bottom)
 			)
 		)
-		(property "Value" "10u X7R 63V"
+		(property "Value" "10uF"
 			(at 174.774 62.096 0)
 			(show_name no)
 			(do_not_autoplace no)
@@ -11244,7 +11244,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C437568"
+		(property "LCSC" "C5156756"
 			(at 172.72 64.77 0)
 			(hide yes)
 			(show_name no)
@@ -11489,7 +11489,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C105871"
+		(property "LCSC" "C25900"
 			(at 38.1 102.87 0)
 			(hide yes)
 			(show_name no)
@@ -11634,7 +11634,7 @@
 				(justify left bottom)
 			)
 		)
-		(property "Value" "27R 1%"
+		(property "Value" "33R 1%"
 			(at 334.01 83.82 90)
 			(show_name no)
 			(do_not_autoplace no)
@@ -11678,7 +11678,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C138021"
+		(property "LCSC" "C25105"
 			(at 328.93 82.55 90)
 			(hide yes)
 			(show_name no)
@@ -12173,7 +12173,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C296710"
+		(property "LCSC" "C1530"
 			(at 134.62 111.76 0)
 			(hide yes)
 			(show_name no)
@@ -12243,7 +12243,7 @@
 				(justify left bottom)
 			)
 		)
-		(property "Value" "AO3404A"
+		(property "Value" "AO3400A"
 			(at 250.19 123.19 0)
 			(show_name no)
 			(do_not_autoplace no)
@@ -12287,7 +12287,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C30010"
+		(property "LCSC" "C20917"
 			(at 245.11 120.65 0)
 			(hide yes)
 			(show_name no)
@@ -12680,7 +12680,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C105871"
+		(property "LCSC" "C25900"
 			(at 48.26 102.87 0)
 			(hide yes)
 			(show_name no)
@@ -13006,7 +13006,7 @@
 				(justify left bottom)
 			)
 		)
-		(property "Value" "10u X7R 63V"
+		(property "Value" "10uF"
 			(at 122.704 62.096 0)
 			(show_name no)
 			(do_not_autoplace no)
@@ -13050,7 +13050,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C437568"
+		(property "LCSC" "C5156756"
 			(at 120.65 64.77 0)
 			(hide yes)
 			(show_name no)
@@ -14103,7 +14103,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C60491"
+		(property "LCSC" "C25741"
 			(at 346.456 107.696 0)
 			(hide yes)
 			(show_name no)
@@ -14195,7 +14195,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C105871"
+		(property "LCSC" "C25900"
 			(at 299.72 114.3 90)
 			(hide yes)
 			(show_name no)
@@ -14401,7 +14401,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C2906861"
+		(property "LCSC" "C25744"
 			(at 60.96 104.1401 0)
 			(hide yes)
 			(show_name no)
@@ -14954,7 +14954,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C60491"
+		(property "LCSC" "C25741"
 			(at 249.174 107.696 0)
 			(hide yes)
 			(show_name no)
@@ -15046,7 +15046,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C105871"
+		(property "LCSC" "C25900"
 			(at 78.74 102.87 0)
 			(hide yes)
 			(show_name no)
@@ -15325,7 +15325,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C60491"
+		(property "LCSC" "C25741"
 			(at 346.456 102.616 0)
 			(hide yes)
 			(show_name no)
@@ -15586,7 +15586,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C296710"
+		(property "LCSC" "C1530"
 			(at 118.11 111.76 0)
 			(hide yes)
 			(show_name no)
@@ -16189,7 +16189,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C2906861"
+		(property "LCSC" "C25744"
 			(at 90.17 104.1401 0)
 			(hide yes)
 			(show_name no)
@@ -16402,7 +16402,7 @@
 				(justify left bottom)
 			)
 		)
-		(property "Value" "10u X7R 63V"
+		(property "Value" "10uF"
 			(at 99.844 62.096 0)
 			(show_name no)
 			(do_not_autoplace no)
@@ -16446,7 +16446,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C437568"
+		(property "LCSC" "C5156756"
 			(at 97.79 64.77 0)
 			(hide yes)
 			(show_name no)
