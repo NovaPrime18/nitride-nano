@@ -368,6 +368,17 @@ async fn main(spawner: Spawner) {
     // PD bus (I2C2, TPS26750 + both INA228s): short, so a missing or stuck PD
     // controller fails fast instead of freezing the executor (and the OLED) for
     // a second.
+    //
+    // 400 kHz fast mode, as designed. The rise time is `2.2 · R · C`, so at
+    // fast-mode's 300 ns budget the 4.7 kΩ pull-ups (R31/R32) need the bus
+    // capacitance kept near 30 pF — which is why the margins here are thin and
+    // why a *loaded* converter could corrupt a frame even though an idle one never
+    // did (the INA228 driver rejects a frame whose reserved low nibble is
+    // non-zero; a mangled address byte NACKs). The fix is on the board: 4.7 kΩ →
+    // ~2.2 kΩ halving the rise time, or ~22–33 Ω series resistors at the drivers.
+    // Dropping this bus to 100 kHz also works but is not the default, because the
+    // PD policy is the only thing that pays for it and the real problem is the
+    // edge, not the clock.
     let mut i2c_pd_config = I2cConfig::default();
     i2c_pd_config.frequency = embassy_stm32::time::Hertz::khz(400);
     i2c_pd_config.timeout = Duration::from_millis(20);
@@ -1105,6 +1116,8 @@ async fn main(spawner: Spawner) {
             let prev_pin = app.telemetry.pin_mw;
             let prev_ina_temp = app.telemetry.ina_temp_c;
             let prev_ina_ok = app.telemetry.ina_ok;
+            let prev_ina_held = app.telemetry.ina_held;
+            let prev_ina_seen = app.telemetry.ina_seen;
             let prev_out_ina = app.telemetry.out_ina;
             // Raw ADC reading of the input divider, compared against the input
             // monitor below (the monitor overwrites `telemetry.vin_mv`).
@@ -1114,6 +1127,8 @@ async fn main(spawner: Spawner) {
             filtered.pin_mw = prev_pin;
             filtered.ina_temp_c = prev_ina_temp;
             filtered.ina_ok = prev_ina_ok;
+            filtered.ina_held = prev_ina_held;
+            filtered.ina_seen = prev_ina_seen;
             filtered.out_ina = prev_out_ina;
             if prev_ina_ok {
                 // Prefer the input INA228's bus voltage over the ADC divider.

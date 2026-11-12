@@ -98,6 +98,8 @@ impl TelemetryFilter {
             pin_mw: 0,
             ina_temp_c: 25,
             ina_ok: false,
+            ina_held: false,
+            ina_seen: false,
             out_ina: crate::state::OutInaTelemetry::default(),
         }
     }
@@ -203,6 +205,8 @@ impl AdcSense {
             pin_mw: 0,
             ina_temp_c: 25,
             ina_ok: false,
+            ina_held: false,
+            ina_seen: false,
             out_ina: crate::state::OutInaTelemetry::default(),
         }
     }

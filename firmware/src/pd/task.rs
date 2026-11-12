@@ -174,11 +174,17 @@ pub async fn pd_task(
                 if !ina_in.is_present() {
                     // The monitor is gone (XT90 without the pull-up rework, a
                     // hot-unplugged part, or the boot probe never found it).
-                    // Drop the input-side readings so nothing downstream treats a
-                    // stale value as live; `vin_mv` keeps the ADC divider value.
+                    // `ina_ok` goes false immediately so nothing downstream treats a
+                    // stale value as live evidence. The readings themselves are only
+                    // cleared once the display hold has expired: for the first
+                    // `INA228_DISPLAY_HOLD_MS` the screen still shows them (flagged
+                    // `ina_held`), and every consumer of `iin_ma`/`pin_mw` already
+                    // gates on `ina_ok`. `vin_mv` keeps the ADC divider value.
                     view.telemetry.ina_ok = false;
-                    view.telemetry.iin_ma = 0;
-                    view.telemetry.pin_mw = 0;
+                    if !ina_in.held() {
+                        view.telemetry.iin_ma = 0;
+                        view.telemetry.pin_mw = 0;
+                    }
                 }
             }
         }
@@ -191,6 +197,7 @@ pub async fn pd_task(
                     power_mw: r.power_mw,
                     die_temp_c: r.die_temp_c,
                     ok: true,
+                    held: true,
                 };
             }
             None => {
@@ -222,7 +229,14 @@ pub async fn pd_task(
         // ---------------------------------------------------------------
         {
             let mut app = app_state.lock().await;
-            publish(&mut app, &view, ina_in_fresh);
+            publish(
+                &mut app,
+                &view,
+                ina_in_fresh,
+                ina_in.held(),
+                ina_in.ever_answered(),
+                ina_out.held(),
+            );
         }
 
         // ---------------------------------------------------------------
@@ -230,8 +244,20 @@ pub async fn pd_task(
         //    struggling bus cannot dominate the executor; a slow negotiation is
         //    already rate-limited by its own command wait and just continues at
         //    the normal period.
+        //
+        //    A monitor that has answered at least once counts as "alive" even while
+        //    its current reads are failing: otherwise three bad reads dropped this
+        //    task to `IDLE_POLL_MS`, and a dropout during load then cost up to 10 s
+        //    of blank telemetry *after* the bus had already recovered — which is
+        //    what made the fallback look sticky. The `SLOW_POLL_AFTER_MS` branch
+        //    still protects the executor if those retries are actually timing out
+        //    rather than NACKing quickly.
         // ---------------------------------------------------------------
-        let alive = mgr.is_present() || ina_in.is_present() || ina_out.is_present();
+        let alive = mgr.is_present()
+            || ina_in.is_present()
+            || ina_out.is_present()
+            || ina_in.ever_answered()
+            || ina_out.ever_answered();
         let period = if !alive {
             Duration::from_millis(IDLE_POLL_MS)
         } else if gather_took.as_millis() > SLOW_POLL_AFTER_MS {
@@ -284,7 +310,14 @@ async fn wait_for_park(app_state: &AppStateMutex) -> bool {
 /// user), the ADC-side telemetry, the UI's mode/preset/highlight selection, the
 /// sweep controller and the EEPROM snapshot. `supply.pd_park` is written because
 /// the PD manager is its only author — see [`crate::state::SupplyState`].
-fn publish(app: &mut AppState, view: &AppState, ina_in_fresh: bool) {
+fn publish(
+    app: &mut AppState,
+    view: &AppState,
+    ina_in_fresh: bool,
+    ina_in_held: bool,
+    ina_in_seen: bool,
+    ina_out_held: bool,
+) {
     app.pd = view.pd;
     app.pd_present = view.pd_present;
     app.pd_seen = view.pd_seen;
@@ -316,4 +349,12 @@ fn publish(app: &mut AppState, view: &AppState, ina_in_fresh: bool) {
     app.telemetry.ina_temp_c = view.telemetry.ina_temp_c;
     app.telemetry.ina_ok = view.telemetry.ina_ok;
     app.telemetry.out_ina = view.telemetry.out_ina;
+
+    // Display-only flags, recomputed every cycle from the device state machines
+    // rather than carried in the clone: they are time-based, and a clone taken
+    // before a `PARK_WAIT_MS` handshake can be a cycle old. `held` is "this
+    // reading is still fit to show"; `ok` above stays the control/safety answer.
+    app.telemetry.ina_held = ina_in_held;
+    app.telemetry.ina_seen = ina_in_seen;
+    app.telemetry.out_ina.held = ina_out_held;
 }

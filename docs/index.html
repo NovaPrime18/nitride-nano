@@ -1,0 +1,985 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>nitride-nano — 240 W in a pocket · open hardware</title>
+<meta name="description" content="A 0–60 V, 20 A USB-C PD bench supply built around a 1 MHz GaN four-switch buck/boost and an LT8390A. 219 W measured at 94.8 %, in 120 × 57 mm. Open hardware.">
+<meta name="author" content="Thommy">
+<meta name="theme-color" content="#08090b">
+<meta name="color-scheme" content="dark">
+<meta property="og:type" content="website">
+<meta property="og:title" content="nitride-nano — 240 W in a pocket">
+<meta property="og:description" content="A 0–60 V, 20 A USB-C PD bench supply built around a 1 MHz GaN four-switch buck/boost and an LT8390A. 219 W measured at 94.8 %, in 120 × 57 mm.">
+<meta property="og:image" content="https://novaprime18.github.io/nitride-nano/assets/img/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="nitride-nano — 240 W in a pocket">
+<meta name="twitter:description" content="A 0–60 V, 20 A USB-C PD bench supply. 1 MHz GaN, 219 W measured at 94.8 %, 120 × 57 mm. Open hardware.">
+<meta name="twitter:image" content="https://novaprime18.github.io/nitride-nano/assets/img/og.png">
+<link rel="canonical" href="https://novaprime18.github.io/nitride-nano/">
+<meta property="og:image:alt" content="nitride-nano — a 240 W USB-C PD bench supply in 120 × 57 mm">
+<meta name="twitter:image:alt" content="nitride-nano — a 240 W USB-C PD bench supply">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="assets/img/favicon-32.png" sizes="32x32" type="image/png">
+<link rel="apple-touch-icon" href="assets/img/apple-touch-icon.png">
+<link rel="preload" href="assets/fonts/Archivo-100_900-normal.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="assets/fonts/JetBrainsMono-400-normal.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="assets/fonts/InstrumentSerif-400-italic.woff2" as="font" type="font/woff2" crossorigin>
+<script>document.documentElement.classList.add("js");</script>
+<link rel="stylesheet" href="assets/css/style.css">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "CreativeWork",
+  "name": "nitride-nano",
+  "description": "A 240 W USB-C PD 3.2 four-switch buck/boost bench supply in 120 × 57 mm, using EPC2367 GaN FETs and an LT8390A controller.",
+  "creator": { "@type": "Person", "name": "Thommy", "url": "https://github.com/NovaPrime18" },
+  "license": "https://ohwr.org/cern_ohl_s_v2.txt",
+  "keywords": "open hardware, USB-C PD, GaN, buck-boost, bench supply, LT8390A, STM32G474",
+  "codeRepository": "https://github.com/NovaPrime18/nitride-nano"
+}
+</script>
+</head>
+<body>
+<a class="skip" href="#overview">Skip to the content</a>
+<div class="scroll-progress" aria-hidden="true"><span id="scroll-bar"></span></div>
+
+<header class="site-head" data-stuck="false" data-open="false">
+  <div class="wrap head-inner">
+    <a class="brand" href="#top" aria-label="nitride-nano, top">
+      <img class="brand-mark" src="assets/logo-mark.svg" alt="" width="40" height="48">
+      nitride<span class="dot">·</span>nano
+      <span class="brand-sub">240 W / 60 V</span>
+    </a>
+    <nav class="nav" id="primary-nav" aria-label="Sections">
+      <a href="#overview">Overview</a>
+      <a href="#efficiency">Lab</a>
+      <a href="#architecture">Inside</a>
+      <a href="#hardware">Hardware</a>
+      <a href="#firmware">Firmware</a>
+      <a href="#bench">Bench</a>
+      <a href="#film">Film</a>
+    </nav>
+    <div class="head-right">
+      <span class="head-status"><span class="pulse" aria-hidden="true"></span>Rev 2 measured · Rev 4 layout</span>
+      <button class="nav-toggle" aria-label="Menu" aria-expanded="false" aria-controls="primary-nav">
+        <span aria-hidden="true"></span>
+      </button>
+    </div>
+  </div>
+</header>
+
+<main id="top">
+
+  <!-- ===================== hero ===================== -->
+  <section class="hero">
+    <div class="wrap hero-grid">
+      <div class="hero-copy">
+        <p class="eyebrow"><span class="dash" aria-hidden="true"></span>Open hardware · USB-C PD 3.2</p>
+        <h1>
+          <span class="line">240 watts.</span>
+          <span class="line">One <em class="serif">pocket.</em></span>
+        </h1>
+        <p class="lede">A 0–60 V, 20 A bench supply built around a 1 MHz GaN four-switch buck/boost and an LT8390A. It drinks from USB-C Power Delivery or an XT90, asks the charger for the right rail, and measures its own efficiency on the way through.</p>
+        <div class="hero-cta">
+          <a class="btn" href="#efficiency">Open the efficiency lab
+            <svg width="14" height="10" viewBox="0 0 14 10" fill="none" aria-hidden="true"><path d="M1 5h11M8.6 1.4 12.2 5l-3.6 3.6" stroke="currentColor" stroke-width="1.2"/></svg>
+          </a>
+          <a class="btn btn--ghost" href="#film">
+            <svg width="10" height="12" viewBox="0 0 10 12" fill="none" aria-hidden="true"><path d="M1 1.2v9.6L9 6 1 1.2Z" fill="currentColor"/></svg>
+            Watch it run
+          </a>
+        </div>
+        <p class="hero-note"><span>Rev 2 bench data</span><span class="bar" aria-hidden="true"></span><span>Rev 4 layout</span><span class="bar" aria-hidden="true"></span><span><b>CERN-OHL-S v2.0</b></span></p>
+      </div>
+
+      <div class="hero-art-wrap">
+        <div class="hero-art">
+          <div class="art-plate" aria-hidden="true"></div>
+          <img src="assets/img/nano-front-1800.webp"
+               srcset="assets/img/nano-front-1100.webp 1100w, assets/img/nano-front-1800.webp 1800w"
+               sizes="(max-width: 1020px) 90vw, 46vw"
+               width="1800" height="1046"
+               alt="nitride-nano: a white six-layer PCB with two yellow XT90 connectors, a USB-C socket, EPC2367 GaN FETs, a 2.2 µH inductor and the NITRIDE-NANO silkscreen."
+               fetchpriority="high">
+          <span class="art-tag art-tag--1"><b>0–60 V</b> out</span>
+          <span class="art-tag art-tag--2"><b>20 A</b> · 240 W</span>
+          <span class="art-tag art-tag--3"><b>1 MHz</b> GaN</span>
+          <span class="art-tag art-tag--4">120 × 57 mm</span>
+        </div>
+        <p class="hero-caption"><span><b>nitride-nano</b> · Rev 2 front</span><span>6-layer · 1.6 mm · 310 placements</span></p>
+      </div>
+    </div>
+
+    <div class="wrap hero-stats">
+      <p class="stats-head" data-reveal>
+        <span>The short version</span>
+        <span>Design target <b>240 W</b> · measured <b>219 W</b> · peak <b>94.8 %</b></span>
+      </p>
+      <div class="stats">
+        <div class="stat" data-reveal><b><span data-count="240" data-decimals="0">240</span><span class="u">W</span></b><span>Output design target</span></div>
+        <div class="stat" data-reveal><b><span data-count="94.8" data-decimals="1">94.8</span><span class="u">%</span></b><span>Peak measured efficiency</span></div>
+        <div class="stat" data-reveal><b><span data-count="219" data-decimals="1">219.0</span><span class="u">W</span></b><span>Measured output · Rev 2</span></div>
+        <div class="stat" data-reveal><b><span data-count="1" data-decimals="0">1</span><span class="u">MHz</span></b><span>Switching frequency</span></div>
+      </div>
+      <div class="ticker" aria-hidden="true">
+        <div class="ticker-track">
+          <span>USB-C PD 3.2</span><span>Fixed PDO</span><span>PPS 5–21 V</span><span>AVS / EPR 15–48 V</span><span>12–48 V in</span><span>0–60 V out</span><span>20 A</span><span>EPC2367 eGaN</span><span>LT8390A</span><span>STM32G474</span><span>2 × INA228</span><span>1 MHz</span><span>120 × 57 mm</span><span>6-layer</span><span>310 placements</span>
+          <span>USB-C PD 3.2</span><span>Fixed PDO</span><span>PPS 5–21 V</span><span>AVS / EPR 15–48 V</span><span>12–48 V in</span><span>0–60 V out</span><span>20 A</span><span>EPC2367 eGaN</span><span>LT8390A</span><span>STM32G474</span><span>2 × INA228</span><span>1 MHz</span><span>120 × 57 mm</span><span>6-layer</span><span>310 placements</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===================== overview ===================== -->
+  <section class="section" id="overview">
+    <div class="wrap">
+      <div class="sec-head" data-reveal>
+        <span class="sec-num">01</span>
+        <h2 class="h2">The bench supply you can <span class="serif">carry.</span></h2>
+        <span class="sec-note">The brief · 2026</span>
+      </div>
+
+      <div class="overview-grid">
+        <div class="overview-lead" data-reveal>
+          <h3 class="h2">Portable power,<br>without the <span class="serif">plastic box.</span></h3>
+          <p class="lede">The Miniware MDP-XP was the starting point: something pocketable, but with a wider voltage range and more of it. Nitride-nano takes USB-C PD or a DC input and turns it into a real bench rail — 0–60 V, 20 A, up to 240 W.</p>
+        </div>
+        <div class="overview-body" data-reveal>
+          <div class="prose">
+            <p>A conventional bench supply is a mains transformer, a heatsink and a fan in a steel box. This is a charger input, a four-switch GaN bridge, one 2.2 µH inductor and a board the size of a chocolate bar. Switching at <strong>1 MHz</strong> is what keeps the magnetics and capacitors small enough to fit; the EPC2367 eGaN devices are what keep that decision from becoming a heating problem.</p>
+            <p>The tricky part is not the buck. It is the middle. A four-switch buck/boost is lossiest when input and output are close together, because both bridges switch. Nitride-nano’s STM32 negotiates a USB-C PD rail chosen around the requested output, keeping the LT8390A in a clean buck or boost region where the application allows it. The charger becomes part of the power stage, not just a socket on the side.</p>
+          </div>
+          <div class="feature-grid">
+            <article class="feature">
+              <span class="n">/ 01</span>
+              <h3>Pocket, not plastic</h3>
+              <p><b>120 × 57 mm</b>, six layers, 1.6 mm, 310 placements. The housing is printed, the heatsink is the lid.</p>
+            </article>
+            <article class="feature">
+              <span class="n">/ 02</span>
+              <h3>PD-aware</h3>
+              <p>Fixed PDO, PPS and AVS/EPR up to 48 V. The firmware <b>asks for a rail</b> instead of accepting whatever appears.</p>
+            </article>
+            <article class="feature">
+              <span class="n">/ 03</span>
+              <h3>GaN at 1 MHz</h3>
+              <p>Four EPC2367 FETs, a 2.2 µH Coilcraft XAL1010 and a controller borrowed from the <b>EVAL-LT8390A</b> topology.</p>
+            </article>
+          </div>
+        </div>
+      </div>
+
+      <figure class="wide-figure" data-reveal>
+        <img src="assets/img/nano-back-1500.webp"
+             srcset="assets/img/nano-back-950.webp 950w, assets/img/nano-back-1500.webp 1500w"
+             sizes="(max-width: 860px) 92vw, 84vw"
+             width="1500" height="763"
+             alt="The back of the nitride-nano board: gold artwork, an atom logo, the word POWAH!, and the output range printed in copper."
+             loading="lazy">
+        <figcaption class="wide-caption"><span><b>Back side</b> · the silkscreen is the datasheet</span><span>0–60 V out · 20 A · 240 W · silkscreen 12–60 V in, rated 12–48 V</span></figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <!-- ===================== efficiency lab ===================== -->
+  <section class="section lab" id="efficiency">
+    <div class="wrap">
+      <div class="sec-head" data-reveal>
+        <span class="sec-num sec-num--ice">02</span>
+        <h2 class="h2">The <span class="serif">efficiency</span> lab.</h2>
+        <span class="sec-note sec-note--ice">Interactive · model + measured</span>
+      </div>
+
+      <div class="lab-intro">
+        <div data-reveal>
+          <h3 class="h2">Slide the<br>operating <span class="serif">point.</span></h3>
+        </div>
+        <div data-reveal>
+          <p class="lede">Move the output power, input rail and output voltage. The curve, the losses and the suggested PD rail follow. The model is anchored to ten revision-2 bench points, with the light-load shape taken from the LT8390A typical curves — and the measured points are plotted on top so you can see where it agrees.</p>
+        </div>
+      </div>
+
+      <div class="lab-grid">
+        <div class="lab-readout" data-reveal>
+          <div class="readout-top">
+            <span class="mono">Live operating point</span>
+            <span class="mode-chip" id="lab-mode-chip" data-mode="boost"><span class="mode-dot" aria-hidden="true"></span><span id="lab-mode">Boost</span></span>
+          </div>
+
+          <p class="eta-big"><span id="eta-val">94.8</span><span class="eta-unit">%</span></p>
+          <span class="eta-label">Conversion efficiency · modelled</span>
+          <p class="eta-caption" id="eta-caption">36.0 V in, 52.4 V out. The LT8390A stays in boost-only operation here.</p>
+
+          <dl class="readout-grid">
+            <div class="ro"><dt>Output</dt><dd><b id="out-v">52.4</b> V</dd></div>
+            <div class="ro"><dt>Output current</dt><dd><b id="out-i">4.18</b> A</dd></div>
+            <div class="ro"><dt>Input power</dt><dd><b id="in-p">231.0</b> W</dd></div>
+            <div class="ro"><dt>Dissipation</dt><dd><b id="loss-w">12.0</b> W</dd></div>
+            <div class="ro ro--wide"><dt>Suggested PD rail</dt><dd><span id="pd-rail">36 V · AVS / EPR</span> <button class="track-btn" id="pd-track" type="button">Track</button></dd></div>
+          </dl>
+
+          <div class="loss-block">
+            <div class="loss-head"><span>Estimated loss split</span><span><b id="loss-total">12.0 W</b></span></div>
+            <div class="loss-bar" role="img" id="loss-bar" aria-label="Stacked bar of estimated losses">
+              <span class="loss-seg loss-seg--out" id="seg-out" style="width:6%"></span>
+              <span class="loss-seg loss-seg--in" id="seg-in" style="width:37%"></span>
+              <span class="loss-seg loss-seg--sw" id="seg-sw" style="width:46%"></span>
+              <span class="loss-seg loss-seg--other" id="seg-other" style="width:12%"></span>
+              <span class="loss-seg loss-seg--fixed" id="seg-fixed" style="width:6%"></span>
+              <span class="loss-seg loss-seg--bb" id="seg-bb" style="width:0%"></span>
+            </div>
+            <ul class="loss-legend">
+              <li><span class="sw loss-seg--out"></span>Output conduction <b id="lg-out">0.7 W</b></li>
+              <li><span class="sw loss-seg--in"></span>Input conduction <b id="lg-in">4.4 W</b></li>
+              <li><span class="sw loss-seg--sw"></span>Switching &amp; core <b id="lg-sw">5.6 W</b></li>
+              <li><span class="sw loss-seg--other"></span>Inductor &amp; other <b id="lg-other">1.4 W</b></li>
+              <li><span class="sw loss-seg--fixed"></span>Quiescent &amp; drive <b id="lg-fixed">0.7 W</b></li>
+              <li><span class="sw loss-seg--bb"></span>4-switch penalty <b id="lg-bb">0.0 W</b></li>
+            </ul>
+          </div>
+
+          <div class="lab-warning" id="lab-warning" role="status" aria-live="polite" hidden>
+            <b>Outside the envelope.</b> <span id="lab-warning-text"></span>
+          </div>
+        </div>
+
+        <div class="lab-chart-card" data-reveal>
+          <div class="chart-top">
+            <span class="chart-title">Efficiency vs output power · <b id="chart-cond">36.0 V → 52.4 V</b></span>
+            <div class="chart-legend">
+              <span><i class="legend-line"></i>Model</span>
+              <span><i class="legend-line legend-line--dash"></i>Beyond 20 A</span>
+              <span><i class="legend-dot"></i>Bench</span>
+            </div>
+          </div>
+
+          <div class="chart" id="chart-wrap">
+            <svg id="eff-chart" viewBox="0 0 800 420" role="img" aria-labelledby="chart-title chart-desc" aria-describedby="chart-help">
+              <title id="chart-title">Efficiency versus output power</title>
+              <desc id="chart-desc">Model efficiency curve for the selected input and output voltage, with the selected operating point and measured bench points.</desc>
+              <defs>
+                <linearGradient id="effFill" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stop-color="#7fd8e6" stop-opacity="0.2"/>
+                  <stop offset="55%" stop-color="#7fd8e6" stop-opacity="0.06"/>
+                  <stop offset="100%" stop-color="#7fd8e6" stop-opacity="0"/>
+                </linearGradient>
+                <pattern id="warnHatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+                  <line x1="0" y1="0" x2="0" y2="8" stroke="#f0a35e" stroke-opacity="0.18" stroke-width="2"/>
+                </pattern>
+              </defs>
+              <g id="eff-grid"></g>
+              <g id="eff-curve"></g>
+              <g id="eff-measured"></g>
+              <g id="eff-hover" style="display:none">
+                <line class="hover-line" id="hover-line" x1="0" y1="0" x2="0" y2="0"/>
+                <circle class="hover-dot" id="hover-dot" r="4" cx="0" cy="0"/>
+              </g>
+              <g id="eff-marker"></g>
+            </svg>
+            <div class="chart-tip" id="chart-tip" aria-hidden="true"></div>
+            <p class="sr-only" id="chart-help">Use the output power slider, or focus the chart and press the left and right arrow keys, to move the operating point.</p>
+          </div>
+
+          <p class="chart-note"><span><b>Tap or click the chart</b> to move the operating point.</span><span>Y axis · conversion efficiency (%)</span></p>
+        </div>
+      </div>
+
+      <div class="lab-controls" data-reveal>
+        <div class="controls-grid">
+          <div class="control">
+            <div class="control-head">
+              <label for="pout">Output power <b>P<sub>out</sub></b></label>
+              <output for="pout" id="pout-out">219<span class="small">W</span></output>
+            </div>
+            <input type="range" id="pout" min="0" max="240" step="1" value="219" aria-describedby="pout-help">
+            <div class="ticks"><span>0 W</span><span>60</span><span>120</span><span>180</span><span>240 W</span></div>
+            <span class="sr-only" id="pout-help">Output power from 0 to 240 watts.</span>
+          </div>
+          <div class="control">
+            <div class="control-head">
+              <label for="vin">Input rail <b>V<sub>in</sub></b></label>
+              <output for="vin" id="vin-out">36.0<span class="small">V</span></output>
+            </div>
+            <input type="range" id="vin" min="12" max="48" step="0.5" value="36" aria-describedby="vin-help">
+            <div class="ticks"><span>12 V</span><span>20</span><span>28</span><span>36</span><span>48 V</span></div>
+            <span class="sr-only" id="vin-help">Input voltage from 12 to 48 volts.</span>
+          </div>
+          <div class="control">
+            <div class="control-head">
+              <label for="vout">Output voltage <b>V<sub>out</sub></b></label>
+              <output for="vout" id="vout-out">52.4<span class="small">V</span></output>
+            </div>
+            <input type="range" id="vout" min="5" max="60" step="0.1" value="52.4" aria-describedby="vout-help">
+            <div class="ticks"><span>5 V</span><span>15</span><span>30</span><span>45</span><span>60 V</span></div>
+            <span class="sr-only" id="vout-help">Output voltage from 5 to 60 volts; 0 volts means the output is off.</span>
+          </div>
+        </div>
+
+        <div class="lab-foot">
+          <div class="presets" role="group" aria-label="Operating point presets">
+            <button class="preset is-active" type="button" data-p="219" data-vin="36" data-vout="52.4">Peak · 36 → 52.4 V</button>
+            <button class="preset" type="button" data-p="217" data-vin="14" data-vout="51.7">Max input · 14 → 51.7 V</button>
+            <button class="preset" type="button" data-p="100" data-vin="28" data-vout="12.4">USB-C buck · 28 → 12.4 V</button>
+            <button class="preset" type="button" data-p="120" data-vin="24" data-vout="24">4-switch · 24 → 24 V</button>
+            <button class="preset" type="button" data-p="10" data-vin="36" data-vout="52.4">Light load · 10 W</button>
+          </div>
+          <div class="lab-buttons">
+            <button class="lab-btn" type="button" id="lab-sweep" aria-pressed="false">
+              <svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true"><path d="M1 5h2M5 1v2M9 5H7M5 9V7" stroke="currentColor" stroke-width="1.2"/><path d="M7 3 9 5 7 7M3 3 1 5l2 2" stroke="currentColor" stroke-width="1.2"/></svg>
+              Sweep 0 → 240 W
+            </button>
+            <button class="lab-btn" type="button" id="lab-track">Auto-track PD</button>
+          </div>
+        </div>
+      </div>
+
+      <p class="model-note"><b>How honest is this?</b> The loss model is an empirical fit to the ten revision-2 bench points, with a light-load term shaped after the LT8390A typical efficiency curves and an added 4-switch penalty where the bridges overlap. It reproduces the measured points to about 1.5 W RMS; the worst point is roughly 3.8 W off. It is a design aid, not a measurement, a thermal guarantee or a PD compliance claim. PD rail suggestions assume 5 A EPR/AVS rails. Above the 20 A current limit the curve is dashed and the point is flagged. The bench table below has the real numbers.</p>
+      <noscript><p class="model-note"><b>JavaScript is off.</b> The lab is showing its default 36 V → 52.4 V, 219 W state and the chart needs JavaScript to draw. The full measured table below works without it.</p></noscript>
+    </div>
+  </section>
+
+  <!-- ===================== architecture ===================== -->
+  <section class="section" id="architecture">
+    <div class="wrap">
+      <div class="sec-head" data-reveal>
+        <span class="sec-num">03</span>
+        <h2 class="h2">One inductor, <span class="serif">four switches.</span></h2>
+        <span class="sec-note">Buck · boost · the awkward middle</span>
+      </div>
+
+      <div class="arch-intro">
+        <div data-reveal>
+          <h3 class="h2">The topology <span class="serif">dictates</span> the losses.</h3>
+        </div>
+        <div data-reveal>
+          <p class="lede">Power enters through USB-C PD or an XT90, crosses the four-switch GaN bridge and a single 2.2 µH inductor, then leaves through the output switch. The STM32 watches both ends with separate INA228 monitors and sets the LT8390A’s CV/CC references. Everything else is protection and UI.</p>
+        </div>
+      </div>
+
+      <div class="arch-figure" data-reveal tabindex="0" role="region" aria-label="Block diagram, scroll horizontally to see the full power and control paths">
+        <svg viewBox="0 0 1000 340" role="img" aria-labelledby="arch-title arch-desc">
+          <title id="arch-title">nitride-nano block diagram</title>
+          <desc id="arch-desc">Power flows from USB-C PD or XT90 through an input stage, a four-switch GaN bridge, a 2.2 microhenry inductor and an output switch to the XT90 output. An STM32G474 controls the bridge and communicates with two INA228 monitors, an OLED, an encoder and the protection circuitry.</desc>
+
+          <!-- power row -->
+          <rect class="box" x="16" y="70" width="132" height="64"/>
+          <text class="t" x="28" y="96">USB-C PD</text>
+          <text class="t--sub" x="28" y="112">TPS26750 · 48 V</text>
+          <text class="t--sub" x="28" y="124">fixed / PPS / AVS</text>
+
+          <rect class="box" x="174" y="70" width="132" height="64"/>
+          <text class="t" x="186" y="96">INPUT</text>
+          <text class="t--sub" x="186" y="112">XT90 / USB-C</text>
+          <text class="t--sub" x="186" y="124">input protection</text>
+
+          <rect class="box box--hot" x="332" y="70" width="158" height="64"/>
+          <text class="t" x="344" y="96">4-SWITCH GaN</text>
+          <text class="t--sub" x="344" y="112">4 × EPC2367</text>
+          <text class="t--sub" x="344" y="124">LT8390A controller</text>
+
+          <rect class="box box--hot" x="516" y="70" width="120" height="64"/>
+          <text class="t" x="528" y="96">2.2 µH</text>
+          <text class="t--sub" x="528" y="112">XAL1010</text>
+          <text class="t--sub" x="528" y="124">1 MHz</text>
+
+          <rect class="box" x="662" y="70" width="120" height="64"/>
+          <text class="t" x="674" y="96">OUTPUT</text>
+          <text class="t--sub" x="674" y="112">load switch</text>
+          <text class="t--sub" x="674" y="124">PWR_G</text>
+
+          <rect class="box" x="808" y="70" width="160" height="64"/>
+          <text class="t" x="820" y="96">XT90 OUT</text>
+          <text class="t--sub" x="820" y="112">0–60 V · 20 A</text>
+          <text class="t--sub" x="820" y="124">240 W target</text>
+
+          <!-- power flows -->
+          <path class="flow" d="M148 102h20"/><path class="node" d="M168 102l-6-3v6z"/>
+          <path class="flow" d="M306 102h20"/><path class="node" d="M326 102l-6-3v6z"/>
+          <path class="flow" d="M490 102h20"/><path class="node" d="M510 102l-6-3v6z"/>
+          <path class="flow" d="M636 102h20"/><path class="node" d="M656 102l-6-3v6z"/>
+          <path class="flow" d="M782 102h20"/><path class="node" d="M802 102l-6-3v6z"/>
+          <path class="pulse" d="M148 102h20"/><path class="pulse pulse--2" d="M306 102h20"/><path class="pulse pulse--3" d="M636 102h20"/>
+
+          <!-- control row -->
+          <rect class="box box--ice" x="250" y="226" width="170" height="62"/>
+          <text class="t" x="262" y="251">STM32G474</text>
+          <text class="t--sub" x="262" y="267">CV / CC · USB-PD · UI</text>
+          <text class="t--sub" x="262" y="279">170 MHz · Rust</text>
+
+          <rect class="box box--ice" x="452" y="226" width="148" height="62"/>
+          <text class="t" x="464" y="251">INA228 × 2</text>
+          <text class="t--sub" x="464" y="267">2 mΩ shunts</text>
+          <text class="t--sub" x="464" y="279">input + output</text>
+
+          <rect class="box box--ice" x="632" y="226" width="148" height="62"/>
+          <text class="t" x="644" y="251">OLED + ENCODER</text>
+          <text class="t--sub" x="644" y="267">128 × 64 · 3 buttons</text>
+          <text class="t--sub" x="644" y="279">live V / I / P / η</text>
+
+          <rect class="box box--ice" x="812" y="226" width="156" height="62"/>
+          <text class="t" x="824" y="251">PROTECTION</text>
+          <text class="t--sub" x="824" y="267">60 V · 20 A · 240 W</text>
+          <text class="t--sub" x="824" y="279">OVP · OCP · NTC</text>
+
+          <!-- control links -->
+          <path class="flow--ice" d="M420 257h28"/><path class="node" d="M452 257l-6-3v6z"/>
+          <path class="flow--ice" d="M600 257h28"/><path class="node" d="M632 257l-6-3v6z"/>
+          <path class="flow--ice" d="M780 257h28"/><path class="node" d="M812 257l-6-3v6z"/>
+          <path class="flow--ice" d="M335 226V134"/>
+          <path class="flow--ice" d="M526 226v-56h120V134"/>
+
+          <!-- auto-tracking PD route -->
+          <path class="flow--ice" d="M250 257H82v-58"/>
+
+          <!-- labels -->
+          <text class="t--sub" x="16" y="52">POWER</text>
+          <text class="t--sub" x="250" y="210">CONTROL &amp; SENSE</text>
+          <circle cx="20" cy="316" r="2.2" fill="#e2b46c"/>
+          <text class="t--sub" x="29" y="320">Power path</text>
+          <line x1="128" y1="316" x2="154" y2="316" stroke="#7fd8e6" stroke-width="1.2" stroke-dasharray="3 3"/>
+          <text class="t--sub" x="162" y="320">Control / sense</text>
+          <text class="t--sub" x="360" y="320">The STM32 asks the PD source for a rail that keeps the bridge out of the lossy 4-switch band.</text>
+        </svg>
+      </div>
+      <p class="arch-hint">Swipe or scroll the diagram →</p>
+
+      <div class="mode-grid">
+        <article class="mode-card" data-reveal>
+          <span class="mode-k">Buck</span>
+          <h3>Input above output.</h3>
+          <p>The high-side switch chops the input, the low-side freewheels. Duty cycle follows V<sub>out</sub>/V<sub>in</sub>; the inductor current is the output current.</p>
+          <div class="mode-meta"><span>V<sub>in</sub> &gt; V<sub>out</sub></span><span>2 FETs switching</span></div>
+          <button class="mode-btn" type="button" data-p="100" data-vin="28" data-vout="12.4">Load 28 → 12.4 V in the lab</button>
+        </article>
+        <article class="mode-card" data-reveal>
+          <span class="mode-k mode-k--ice">Boost</span>
+          <h3>Output above input.</h3>
+          <p>Energy is stored in the inductor and delivered to the output at a higher voltage. Input current is the inductor current, which is why the low-voltage, high-power points are the hard ones.</p>
+          <div class="mode-meta"><span>V<sub>in</sub> &lt; V<sub>out</sub></span><span>measured best: 36 → 52 V</span></div>
+          <button class="mode-btn" type="button" data-p="219" data-vin="36" data-vout="52.4">Load 36 → 52.4 V in the lab</button>
+        </article>
+        <article class="mode-card" data-reveal>
+          <span class="mode-k">4-switch</span>
+          <h3>Input near output.</h3>
+          <p>Both bridges switch, the inductor sees the difference and the losses climb. The firmware tries to negotiate a PD rail that avoids this band; the interactive lab shows what happens when it cannot.</p>
+          <div class="mode-meta"><span>V<sub>in</sub> ≈ V<sub>out</sub></span><span>loss penalty</span></div>
+          <button class="mode-btn" type="button" data-p="120" data-vin="24" data-vout="24">Load 24 → 24 V in the lab</button>
+        </article>
+      </div>
+
+      <div class="tracking-note" data-reveal>
+        <span class="big">Auto-<br>track.</span>
+        <p>The STM32 reads the requested output and negotiates a fixed PDO, PPS or AVS/EPR rail that gives the LT8390A room to work. On a 52 V output that can mean asking for 36 V instead of taking 48 V and sitting in the four-switch region — at lower power, where the 36 V rail can still carry the load. At 219 W the 36 V EPR rail is only 180 W, so 48 V becomes the only USB-C option. The <b>Track</b> button in the lab does the same calculation against the loss model.</p>
+        <span class="tag">Firmware feature</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===================== hardware ===================== -->
+  <section class="section" id="hardware">
+    <div class="wrap">
+      <div class="sec-head" data-reveal>
+        <span class="sec-num">04</span>
+        <h2 class="h2">No room to <span class="serif">hide.</span></h2>
+        <span class="sec-note">Board tour · 120 × 57 mm</span>
+      </div>
+
+      <div class="hardware-grid">
+        <div class="board-wrap" data-reveal>
+          <div class="board-stage" id="board-stage">
+            <img src="assets/img/nano-front-1800.webp"
+                 srcset="assets/img/nano-front-1100.webp 1100w, assets/img/nano-front-1800.webp 1800w"
+                 sizes="(max-width: 1020px) 92vw, 60vw"
+                 width="1800" height="1046"
+                 alt="The nitride-nano board, front side up, showing the USB-C socket, two XT90 connectors, GaN power stage, inductor and STM32."
+                 loading="lazy">
+            <button class="hotspot is-active" type="button" style="--x:8.5%;--y:77.5%" data-hs="0" aria-label="USB-C PD input"><span>01</span></button>
+            <button class="hotspot" type="button" style="--x:13.2%;--y:43%" data-hs="1" aria-label="XT90 input"><span>02</span></button>
+            <button class="hotspot" type="button" style="--x:42.2%;--y:56%" data-hs="2" aria-label="GaN power stage"><span>03</span></button>
+            <button class="hotspot" type="button" style="--x:59%;--y:39%" data-hs="3" aria-label="Inductor"><span>04</span></button>
+            <button class="hotspot" type="button" style="--x:57.5%;--y:76%" data-hs="4" aria-label="Microcontroller"><span>05</span></button>
+            <button class="hotspot" type="button" style="--x:88.5%;--y:55%" data-hs="5" aria-label="XT90 output"><span>06</span></button>
+          </div>
+          <p class="board-hint"><b>Hover or tap a marker.</b> Six places worth knowing; the rest is decoupling.</p>
+        </div>
+
+        <aside class="board-side" data-reveal>
+          <div class="hs-panel" aria-live="polite">
+            <span class="hs-index" id="hs-index">01 / 06 · INPUT</span>
+            <h3 class="hs-title" id="hs-title">USB-C PD input</h3>
+            <p class="hs-desc" id="hs-desc">A TPS26750 PD controller negotiates Fixed PDO, PPS and AVS/EPR contracts up to 48 V. The STM32 can ask for a specific rail rather than accepting the first offer.</p>
+            <div class="hs-meta" id="hs-meta"><span><b>TPS26750</b></span><span>I²C</span><span>up to 48 V</span></div>
+          </div>
+
+          <div class="stackup">
+            <h4><span>Stack-up</span><span><b>6 layers</b></span></h4>
+            <div class="stackup-rows">
+              <div class="stackup-row stackup-row--cu"><span>F.Cu</span><span>signal + pours</span><span>35 µm</span></div>
+              <div class="stackup-row stackup-row--di"><span>prepreg</span><span>FR4</span><span>0.10 mm</span></div>
+              <div class="stackup-row stackup-row--cu"><span>In1.Cu</span><span>PWR</span><span>35 µm</span></div>
+              <div class="stackup-row stackup-row--di"><span>core</span><span>FR4</span><span>0.535 mm</span></div>
+              <div class="stackup-row stackup-row--cu"><span>In2.Cu</span><span>GND</span><span>35 µm</span></div>
+              <div class="stackup-row stackup-row--di"><span>prepreg</span><span>FR4</span><span>0.10 mm</span></div>
+              <div class="stackup-row stackup-row--cu"><span>In3.Cu</span><span>signal</span><span>35 µm</span></div>
+              <div class="stackup-row stackup-row--di"><span>core</span><span>FR4</span><span>0.535 mm</span></div>
+              <div class="stackup-row stackup-row--cu"><span>In4.Cu</span><span>signal</span><span>35 µm</span></div>
+              <div class="stackup-row stackup-row--di"><span>prepreg</span><span>FR4</span><span>0.10 mm</span></div>
+              <div class="stackup-row stackup-row--cu"><span>B.Cu</span><span>signal + artwork</span><span>35 µm</span></div>
+            </div>
+            <div class="stackup-total"><span>Finished thickness</span><b>1.6 mm</b></div>
+          </div>
+
+          <dl class="hw-facts">
+            <div class="hw-fact"><dt>Board</dt><dd><b>120 × 57 mm</b></dd></div>
+            <div class="hw-fact"><dt>Placements</dt><dd><b>310</b></dd></div>
+            <div class="hw-fact"><dt>Copper</dt><dd><b>1 oz</b> · 35 µm</dd></div>
+            <div class="hw-fact"><dt>Power FETs</dt><dd><b>4 ×</b> EPC2367</dd></div>
+          </dl>
+        </aside>
+      </div>
+
+      <dl class="spec-list" data-reveal>
+        <div class="spec"><dt>Input</dt><dd>12–48 V · USB-C PD 3.2 or XT90</dd></div>
+        <div class="spec"><dt>Output</dt><dd><b>0–60 V</b> · 20 A · 240 W</dd></div>
+        <div class="spec"><dt>Topology</dt><dd>4-switch buck/boost, LT8390A</dd></div>
+        <div class="spec"><dt>Switching</dt><dd><b>1 MHz</b></dd></div>
+        <div class="spec"><dt>Power FETs</dt><dd>EPC2367 eGaN</dd></div>
+        <div class="spec"><dt>Inductor</dt><dd>2.2 µH · XAL1010-222MED</dd></div>
+        <div class="spec"><dt>MCU</dt><dd>STM32G474CEU6 · Cortex-M4</dd></div>
+        <div class="spec"><dt>Monitors</dt><dd>2 × INA228 · 2 mΩ shunts</dd></div>
+        <div class="spec"><dt>Display</dt><dd>SSD1306 128 × 64 OLED</dd></div>
+        <div class="spec"><dt>PD</dt><dd>Fixed · PPS 5–21 V · AVS/EPR 15–48 V</dd></div>
+        <div class="spec"><dt>Housing</dt><dd>Printed · integrated heatsink</dd></div>
+        <div class="spec"><dt>Licence</dt><dd><b>CERN-OHL-S v2.0</b></dd></div>
+      </dl>
+    </div>
+  </section>
+
+  <!-- ===================== firmware ===================== -->
+  <section class="section" id="firmware">
+    <div class="wrap">
+      <div class="sec-head" data-reveal>
+        <span class="sec-num sec-num--ice">05</span>
+        <h2 class="h2">The power supply’s <span class="serif">conscience.</span></h2>
+        <span class="sec-note sec-note--ice">Rust · Embassy · STM32G474</span>
+      </div>
+
+      <div class="fw-grid">
+        <div class="terminal" data-reveal>
+          <div class="term-bar">
+            <span class="term-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span class="term-title"><b>nitride-nano</b> / abridged serial log / 115200</span>
+          </div>
+          <div class="term-tabs" role="tablist" aria-label="Firmware logs">
+            <button class="term-tab" type="button" role="tab" id="tab-preflight" aria-controls="panel-preflight" aria-selected="true">Preflight</button>
+            <button class="term-tab" type="button" role="tab" id="tab-enable" aria-controls="panel-enable" aria-selected="false">Enable sequence</button>
+            <button class="term-tab" type="button" role="tab" id="tab-protect" aria-controls="panel-protect" aria-selected="false">Protection</button>
+          </div>
+
+          <div class="term-panel is-active" id="panel-preflight" role="tabpanel" aria-labelledby="tab-preflight">
+            <div class="term-body"><span class="ln"><span class="dim">boot</span> board detect: INA228 U9@0x40=true U12@0x44=true | OLED@0x3c ack=true | UI pull-ups=true <span class="ice">-&gt; rev3 power path ACTIVE</span></span>
+<span class="ln"><span class="dim">boot</span> adc self-test: VREFINT raw=1503, internal TS raw=918 <span class="ok">[PASS]</span></span>
+<span class="ln"><span class="dim">preflight</span> ADC/DAC reference <span class="ok">[PASS]</span></span>
+<span class="ln"><span class="dim">preflight</span> thermistors plausible <span class="ok">[PASS]</span> -40…125 °C</span>
+<span class="ln"><span class="dim">preflight</span> gate-line readback <span class="ok">[PASS]</span> PB1=1 PB2=0 PB3=0 PB6=0</span>
+<span class="ln"><span class="dim">preflight</span> input voltage <span class="ok">[PASS]</span> 24.1 V</span>
+<span class="ln"><span class="dim">preflight</span> input INA228 <span class="ok">[PASS]</span> 0x40</span>
+<span class="ln"><span class="dim">preflight</span> output INA228 <span class="ok">[PASS]</span> 0x44</span>
+<span class="ln"><span class="dim">preflight</span> SSD1306 <span class="ok">[PASS]</span> 0x3c</span>
+<span class="ln"><span class="dim">preflight</span> <span class="ok">PASS - 8/10 checks, 2 warning(s); converter enable ARMED</span></span>
+<span class="ln"><span class="dim">supply</span> state=Parked, load switch open, DACs parked<span class="cursor" aria-hidden="true"></span></span></div>
+            <div class="term-foot"><span>Abridged from firmware/BENCH.md</span><span>nothing energised yet</span></div>
+          </div>
+
+          <div class="term-panel" id="panel-enable" role="tabpanel" aria-labelledby="tab-enable" hidden>
+            <div class="term-body"><span class="ln"><span class="dim">supply</span> enable requested: 52.00 V / 10.00 A</span>
+<span class="ln"><span class="dim">supply</span> Conv-Disable -&gt; enabled, bridge parked</span>
+<span class="ln"><span class="dim">supply</span> CV setpoint 52.00 V, DAC code 2841</span>
+<span class="ln"><span class="dim">supply</span> CNV-EN-LOADEN raised, conversion starts</span>
+<span class="ln"><span class="dim">supply</span> Vout reached setpoint <span class="ok">[PASS]</span> 52.03 V</span>
+<span class="ln"><span class="dim">supply</span> PWR_G closed, load connected</span>
+<span class="ln"><span class="dim">supply</span> state=<span class="ice">Running</span>  Vin=36.0 V  Vout=52.03 V</span>
+<span class="ln"><span class="dim">supply</span> Iout=4.18 A  Pout=217.5 W  Iin=6.42 A</span>
+<span class="ln"><span class="dim">supply</span> efficiency 94.7 %  ·  rail requested 36 V AVS</span>
+<span class="ln"><span class="dim">ui</span> repaint 41 ms · encoder delta +0<span class="cursor" aria-hidden="true"></span></span></div>
+            <div class="term-foot"><span>Three signals, in order</span><span>bridge → conversion → load</span></div>
+          </div>
+
+          <div class="term-panel" id="panel-protect" role="tabpanel" aria-labelledby="tab-protect" hidden>
+            <div class="term-body"><span class="ln"><span class="dim">fault</span> output-not-reached <span class="warn">[TRIP]</span> 52.0 V asked, 3.1 V measured after 250 ms</span>
+<span class="ln"><span class="dim">fault</span> output-above-setpoint <span class="warn">[TRIP]</span> 53.4 V &gt; 52.8 V limit</span>
+<span class="ln"><span class="dim">fault</span> output switch failed <span class="warn">[TRIP]</span> PWR_G high, no output current</span>
+<span class="ln"><span class="dim">fault</span> input OCP / OVP <span class="warn">[TRIP]</span> 20 A / 58 V</span>
+<span class="ln"><span class="dim">fault</span> overtemperature <span class="warn">[TRIP]</span> NTC plausibility and rate limit</span>
+<span class="ln"><span class="dim">fault</span> preflight failed <span class="bad">[BLOCK]</span> converter enable refused</span>
+<span class="ln"><span class="dim">supply</span> action: park both DACs, open PWR_G, latch fault, LED code 7</span>
+<span class="ln"><span class="dim">supply</span> recovery: NRST or explicit service command; no automatic retry<span class="cursor" aria-hidden="true"></span></span></div>
+            <div class="term-foot"><span>Faults latch</span><span>no unattended restarts</span></div>
+          </div>
+        </div>
+
+        <div class="fw-side" data-reveal>
+          <div class="oled-wrap">
+            <div class="oled" role="img" aria-label="OLED UI preview, linked to the efficiency lab sliders">
+              <div class="oled-screen" aria-hidden="true">
+                <div class="oled-top"><span>NANO · CV</span><span id="oled-rail">36.0 V IN</span></div>
+                <div class="oled-main"><span id="oled-vout">52.0</span><span class="oled-unit">V</span></div>
+                <div class="oled-rows">
+                  <div class="oled-row"><span>IOUT</span><b><span id="oled-iout">4.18</span> A</b></div>
+                  <div class="oled-row"><span>POUT</span><b><span id="oled-pout">217.4</span> W</b></div>
+                  <div class="oled-row"><span>EFF</span><b><span id="oled-eta">94.8</span> %</b></div>
+                  <div class="oled-row"><span>MODE</span><b><span id="oled-mode">BOOST</span></b></div>
+                </div>
+                <span class="oled-badge">OUTPUT ON · INA</span>
+              </div>
+            </div>
+            <p class="oled-note"><b>Wired to the lab.</b> Move a slider above and this panel updates with the selected operating point.</p>
+          </div>
+
+          <dl class="fw-specs">
+            <div><dt>CV accuracy</dt><dd><b>±20 mV</b> at 20 V</dd></div>
+            <div><dt>CC ranges</dt><dd>0.3–5 A · 2.5–20 A</dd></div>
+            <div><dt>Protection</dt><dd>60 V · 20 A · 240 W</dd></div>
+            <div><dt>Reflash</dt><dd><b>USB-C DFU</b> · no dongle</dd></div>
+          </dl>
+
+          <div class="fw-note">
+            <span class="k">Why it matters</span>
+            <p>Every output enable is a sequence, not a switch. The firmware refuses to close the load switch until the converter has reached its setpoint — and refuses to enable at all if the preflight fails.</p>
+          </div>
+        </div>
+      </div>
+
+      <ul class="fw-features" data-reveal>
+        <li><span class="n">01</span><div><h3>Sequenced enable</h3><p>The converter is enabled with both bridges parked; conversion starts before the load switch closes. A half-enabled output stage is not a state it can enter.</p></div></li>
+        <li><span class="n">02</span><div><h3>Preflight interlock</h3><p>ADC/DAC references, thermistors, gate-line readback and input voltage are checked before anything is energised. A failure latches and refuses every enable.</p></div></li>
+        <li><span class="n">03</span><div><h3>Two monitors, two ends</h3><p>Separate INA228s on 2 mΩ shunts measure input and output. The output monitor is authoritative for the displayed V, I, P and η — and proves the load switch closed.</p></div></li>
+        <li><span class="n">04</span><div><h3>Board-aware firmware</h3><p>The same binary recognises rev2 and rev3 hardware. On the wrong board it leaves every rev3-only pin parked and refuses output enable, rather than guessing.</p></div></li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- ===================== bench ===================== -->
+  <section class="section" id="bench">
+    <div class="wrap">
+      <div class="sec-head" data-reveal>
+        <span class="sec-num">06</span>
+        <h2 class="h2">Thirteen <span class="serif">points</span> on the bench.</h2>
+        <span class="sec-note">Rev 1 · Rev 2 · measured</span>
+      </div>
+
+      <div class="bench-stats" data-reveal>
+        <div class="bench-stat"><b><span data-count="94.8" data-decimals="1">94.8</span><span class="u">%</span></b><span>Peak efficiency · 36 → 52.4 V</span></div>
+        <div class="bench-stat"><b><span data-count="219.0" data-decimals="1">219.0</span><span class="u">W</span></b><span>Peak measured output</span></div>
+        <div class="bench-stat"><b><span data-count="240.8" data-decimals="1">240.8</span><span class="u">W</span></b><span>Highest input power</span></div>
+        <div class="bench-stat"><b><span data-count="90.2" data-decimals="1">90.2</span><span class="u">%</span></b><span>At that maximum input</span></div>
+      </div>
+
+      <div class="bench-grid">
+        <div class="scatter-card" data-reveal>
+          <div class="scatter-top">
+            <span class="chart-title">Measured efficiency vs output power</span>
+            <span class="chart-legend"><span><i class="legend-dot"></i>one dot = one bench point</span></span>
+          </div>
+          <div class="scatter" id="scatter-wrap">
+            <svg id="bench-chart" viewBox="0 0 800 420" role="img" aria-labelledby="bench-chart-title bench-chart-desc">
+              <title id="bench-chart-title">Measured efficiency versus output power</title>
+              <desc id="bench-chart-desc">Scatter plot of thirteen measured operating points from revisions one and two, with efficiency between 86 and 96 percent.</desc>
+              <g id="scatter-grid"></g>
+              <g id="scatter-pts"></g>
+            </svg>
+            <div class="scatter-tip" id="scatter-tip" aria-hidden="true"></div>
+          </div>
+          <div class="scatter-legend">
+            <span><i class="l-xt90"></i>Rev 2 XT90</span>
+            <span><i class="l-usbc"></i>Rev 2 USB-C</span>
+            <span><i class="l-rev1"></i>Rev 1</span>
+          </div>
+        </div>
+
+        <div class="bench-copy" data-reveal>
+          <div class="prose">
+            <p>Revision one reached <strong>164 W out at 94.1 %</strong>. Revision two moved to a 2.2 µH Coilcraft XAL1010 and reached <strong>219 W out at 94.8 %</strong>, with 36 V in and 52.4 V out. A separate 14 V input run reached 240.8 W in and 217.1 W out at 90.2 %.</p>
+            <p>Peak efficiency is one point, not a personality. The low-voltage, high-current points are the honest stress test: 20 V → 6.4 V at 12.9 A measured 87.0 %, and 13.81 V → 38.6 V at 4 A measured 88.0 %. Those are the numbers the thermal design has to survive.</p>
+          </div>
+          <div class="callout"><b>Measurement, not simulation.</b> Every row in the table is a bench reading, not a model output. The lab above is a model; this table is the evidence.</div>
+          <div class="equipment">
+            <span><b>Source</b> Riden RD6024</span>
+            <span><b>Load</b> EA-EL 3160-60</span>
+            <span><b>Efficiency</b> P<sub>out</sub> / P<sub>in</sub></span>
+          </div>
+        </div>
+      </div>
+
+      <div class="table-tools" data-reveal>
+        <div class="filters" role="group" aria-label="Filter bench results">
+          <button class="filter is-active" type="button" data-filter="all">All points · 13</button>
+          <button class="filter" type="button" data-filter="xt90">Rev 2 XT90 · 7</button>
+          <button class="filter" type="button" data-filter="usbc">Rev 2 USB-C · 3</button>
+          <button class="filter" type="button" data-filter="rev1">Rev 1 · 3</button>
+        </div>
+        <a class="download" href="data/bench.csv" download>Download the measurements · CSV ↓</a>
+      </div>
+
+      <div class="table-wrap" data-reveal>
+        <table class="data-table">
+          <caption>Measured operating points · input and output power from the bench meters, efficiency = P<sub>out</sub> / P<sub>in</sub></caption>
+          <thead>
+            <tr><th scope="col">#</th><th scope="col">Input</th><th scope="col">Output</th><th scope="col">P<sub>in</sub></th><th scope="col">P<sub>out</sub></th><th scope="col">Efficiency</th></tr>
+          </thead>
+          <tbody>
+            <tr class="group" data-group="rev1"><th scope="colgroup" colspan="6">Revision 1 · 1 MHz · earlier power stage</th></tr>
+            <tr data-group="rev1"><td class="r">R1-1</td><td>25 V · 7.00 A</td><td>36.6 V · 4.48 A</td><td>174.2 W</td><td>164.0 W</td><td class="eta">94.1 %</td></tr>
+            <tr data-group="rev1"><td class="r">R1-2</td><td>40 V · 3.61 A</td><td>37.1 V · 3.48 A</td><td>144.3 W</td><td>129.1 W</td><td class="eta">89.5 %</td></tr>
+            <tr data-group="rev1"><td class="r">R1-3</td><td>13 V · 9.28 A</td><td>36.5 V · 3.00 A</td><td>120.6 W</td><td>109.1 W</td><td class="eta">90.5 %</td></tr>
+
+            <tr class="group" data-group="usbc"><th scope="colgroup" colspan="6">Revision 2 · USB-C input</th></tr>
+            <tr data-group="usbc"><td class="r">R2-U1</td><td>28 V · 3.96 A</td><td>12.4 V · 8.04 A</td><td>110.8 W</td><td>99.7 W</td><td class="eta">90.0 %</td></tr>
+            <tr data-group="usbc"><td class="r">R2-U2</td><td>36 V · 2.29 A</td><td>12.4 V · 6.09 A</td><td>82.4 W</td><td>75.5 W</td><td class="eta">91.7 %</td></tr>
+            <tr data-group="usbc"><td class="r">R2-U3</td><td>20 V · 4.75 A</td><td>6.4 V · 12.92 A</td><td>95.0 W</td><td>82.7 W</td><td class="eta">87.0 %</td></tr>
+
+            <tr class="group" data-group="xt90"><th scope="colgroup" colspan="6">Revision 2 · XT90 input</th></tr>
+            <tr data-group="xt90"><td class="r">R2-X1</td><td>16 V · 10.54 A</td><td>52.0 V · 2.97 A</td><td>168.6 W</td><td>154.4 W</td><td class="eta">91.6 %</td></tr>
+            <tr data-group="xt90"><td class="r">R2-X2</td><td>13.81 V · 12.71 A</td><td>38.6 V · 4.00 A</td><td>175.5 W</td><td>154.4 W</td><td class="eta">88.0 %</td></tr>
+            <tr data-group="xt90"><td class="r">R2-X3</td><td>16 V · 14.13 A</td><td>51.7 V · 4.00 A</td><td>226.1 W</td><td>206.8 W</td><td class="eta">91.5 %</td></tr>
+            <tr data-group="xt90"><td class="r">R2-X4</td><td>16 V · 14.86 A</td><td>51.8 V · 4.20 A</td><td>237.8 W</td><td>217.6 W</td><td class="eta">91.5 %</td></tr>
+            <tr data-group="xt90"><td class="r">R2-X5</td><td>14 V · 17.20 A</td><td>51.7 V · 4.20 A</td><td>240.8 W</td><td>217.1 W</td><td class="eta">90.2 %</td></tr>
+            <tr data-group="xt90"><td class="r">R2-X6</td><td>24 V · 9.72 A</td><td>52.0 V · 4.18 A</td><td>233.3 W</td><td>217.4 W</td><td class="eta">93.2 %</td></tr>
+            <tr class="peak-row" data-group="xt90"><td class="r peak">R2-X7</td><td>36 V · 6.42 A</td><td>52.4 V · 4.18 A</td><td>231.1 W</td><td class="peak">219.0 W</td><td class="eta peak">94.8 %</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="bench-note">Efficiency is computed as P<sub>out</sub> / P<sub>in</sub> from the recorded meter readings; the output currents shown are the measured values. Revision 1 used a different inductor and is included for comparison, not as a like-for-like revision. Rev 2 input was either USB-C PD or XT90 as marked.</p>
+    </div>
+  </section>
+
+  <!-- ===================== thermal ===================== -->
+  <section class="section" id="thermal">
+    <div class="wrap">
+      <div class="sec-head" data-reveal>
+        <span class="sec-num">07</span>
+        <h2 class="h2">The enclosure is the <span class="serif">heatsink.</span></h2>
+        <span class="sec-note">FreeCAD · 10 W · fan fitted</span>
+      </div>
+
+      <div class="thermal-grid">
+        <figure class="thermal-figure" data-reveal>
+          <img src="assets/img/thermal-1600.webp"
+               width="1600" height="915"
+               alt="FreeCAD thermal study of the nitride-nano housing, translucent, with the heatsink lid and internal components; the lid runs coolest and the GaN devices are the warm spots."
+               loading="lazy">
+          <figcaption><span><b>Thermal study</b> · enclosure surface</span><span>10 W applied to the heatsink · fan fitted</span></figcaption>
+        </figure>
+
+        <div class="thermal-copy" data-reveal>
+          <p class="thermal-big">38 °C<span>enclosure, modelled, with a fan and 10 W of losses</span></p>
+          <div class="prose">
+            <p>The printed housing is not a box with a board inside it; it is the thermal solution. The lid is a finned aluminium-backed heatsink, and the GaN FETs sit against it through the board. A FreeCAD study with 10 W applied to the heatsink and a fan fitted put the enclosure at about <strong>38 °C</strong>.</p>
+            <p>On the bench the story is more specific: the GaN devices sat near <strong>60 °C</strong>, while the inductor core reached about <strong>90 °C</strong> — by far the hottest component on the board. The next thermal revision starts with the magnetics, not the semiconductors.</p>
+          </div>
+          <div class="thermal-facts">
+            <div class="thermal-fact"><span>Enclosure · model</span><b>≈ 38 °C</b></div>
+            <div class="thermal-fact"><span>GaN FETs · bench</span><b>≈ 60 °C</b></div>
+            <div class="thermal-fact"><span>Inductor core · bench</span><b class="hot">≈ 90 °C</b></div>
+            <div class="thermal-fact"><span>Losses applied</span><b>10 W · fan</b></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===================== film ===================== -->
+  <section class="film" id="film">
+    <div class="wrap">
+      <div class="film-head" data-reveal>
+        <div>
+          <p class="eyebrow eyebrow--ice"><span class="dash" aria-hidden="true"></span>08 — Film</p>
+          <h2 class="film-title">See it <em>run.</em></h2>
+        </div>
+        <p class="film-meta">A short film about the board, the bench and the noise of a 1 MHz converter. Sound is off by default — the fan is not the interesting part.</p>
+      </div>
+
+      <figure class="video-frame" id="video-frame" data-video-id="ENoYF4uJdI8" data-reveal>
+        <img class="video-poster" src="assets/img/film-poster.webp" width="1280" height="720"
+             alt="Macro view of the nitride-nano GaN power stage: two EPC2367 eGaN FETs, the inductor and ceramic capacitors on a white PCB."
+             loading="lazy">
+        <div class="video-shade" aria-hidden="true"></div>
+        <span class="video-badge"><i aria-hidden="true"></i>Film · no sound required</span>
+        <button class="video-play" type="button" id="video-play" aria-label="Play the nitride-nano film">
+          <svg width="20" height="24" viewBox="0 0 20 24" fill="none" aria-hidden="true"><path d="M2 2.5v19L18 12 2 2.5Z" fill="currentColor"/></svg>
+        </button>
+        <figcaption class="video-caption">
+          <span><span class="k">nitride-nano · the film</span><span class="t">240 watts, on the bench.</span></span>
+          <span class="dur">YouTube · silent by default</span>
+        </figcaption>
+        <div class="video-embed" id="video-embed"></div>
+        <div class="video-error" id="video-error" role="status" hidden>
+          <span>The embed did not start here.</span>
+          <a href="https://www.youtube.com/watch?v=ENoYF4uJdI8" target="_blank" rel="noopener">Watch on YouTube ↗</a>
+        </div>
+      </figure>
+
+      <div class="video-controls" data-reveal>
+        <div class="left">
+          <button class="vbtn" type="button" id="video-toggle" aria-pressed="false">
+            <svg width="8" height="10" viewBox="0 0 8 10" fill="none" aria-hidden="true"><path d="M1 1.2v7.6L7 5 1 1.2Z" fill="currentColor"/></svg>
+            <span>Play</span>
+          </button>
+          <button class="vbtn" type="button" id="video-mute" aria-pressed="true">
+            <svg width="12" height="10" viewBox="0 0 12 10" fill="none" aria-hidden="true"><path d="M1 3.5h2L6 1v8L3 6.5H1v-3Z" stroke="currentColor"/><path d="m8 3 3 4M11 3 8 7" stroke="currentColor"/></svg>
+            <span>Sound off</span>
+          </button>
+        </div>
+        <a class="video-link" href="https://www.youtube.com/watch?v=ENoYF4uJdI8" target="_blank" rel="noopener">Open on YouTube ↗</a>
+      </div>
+      <p class="film-note">The embed loads only when it is needed. It pays silently while it is on screen and pauses when it leaves; the play and sound controls are yours. If the browser blocks autoplay, the poster stays and the play button starts it.</p>
+    </div>
+  </section>
+
+  <!-- ===================== gallery ===================== -->
+  <section class="section" id="gallery">
+    <div class="wrap">
+      <div class="gallery-head" data-reveal>
+        <div>
+          <div class="sec-head" style="margin-bottom:0;border-top:0;padding-top:0">
+            <span class="sec-num">09</span>
+            <h2 class="h2">Every <span class="serif">side.</span></h2>
+          </div>
+        </div>
+        <div class="rail-nav">
+          <button class="rail-btn" type="button" id="rail-prev" aria-label="Previous image">
+            <svg width="14" height="10" viewBox="0 0 14 10" fill="none" aria-hidden="true"><path d="M13 5H2M5.4 1.4 1.8 5l3.6 3.6" stroke="currentColor" stroke-width="1.2"/></svg>
+          </button>
+          <button class="rail-btn" type="button" id="rail-next" aria-label="Next image">
+            <svg width="14" height="10" viewBox="0 0 14 10" fill="none" aria-hidden="true"><path d="M1 5h11M8.6 1.4 12.2 5l-3.6 3.6" stroke="currentColor" stroke-width="1.2"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="rail-wrap">
+        <div class="rail" id="rail" tabindex="0" aria-label="Image gallery, scroll horizontally">
+          <figure class="rail-item rail-item--fit">
+            <button type="button" data-full="assets/img/nano-front-1800.webp" data-caption="Rev 2 front · 120 × 57 mm, six layers">
+              <span class="rail-num">01</span>
+              <img src="assets/img/nano-front-1100.webp" width="1100" height="639" alt="nitride-nano front render" loading="lazy">
+              <figcaption><b>Front</b><span>Rev 2 render</span></figcaption>
+            </button>
+          </figure>
+          <figure class="rail-item rail-item--fit">
+            <button type="button" data-full="assets/img/nano-back-1500.webp" data-caption="Rev 2 back · POWAH!, the atom and the output range">
+              <span class="rail-num">02</span>
+              <img src="assets/img/nano-back-1500.webp" width="1500" height="763" alt="nitride-nano back artwork" loading="lazy">
+              <figcaption><b>Back</b><span>Silkscreen</span></figcaption>
+            </button>
+          </figure>
+          <figure class="rail-item">
+            <button type="button" data-full="assets/img/enclosure-wide.webp" data-caption="Rev 2 in the printed housing · 12.4 V into a load">
+              <span class="rail-num">03</span>
+              <img src="assets/img/nano-photo-1100.webp" width="1100" height="828" alt="nitride-nano in its black printed housing, running" loading="lazy">
+              <figcaption><b>Housing</b><span>Rev 2, running</span></figcaption>
+            </button>
+          </figure>
+          <figure class="rail-item rail-item--fit">
+            <button type="button" data-full="assets/img/detail-gan.webp" data-caption="EPC2367 eGaN FETs and the 2.2 µH inductor · 1 MHz">
+              <span class="rail-num">04</span>
+              <img src="assets/img/detail-gan.webp" width="860" height="700" alt="Macro render of the GaN power stage" loading="lazy">
+              <figcaption><b>Power stage</b><span>GaN · 1 MHz</span></figcaption>
+            </button>
+          </figure>
+          <figure class="rail-item">
+            <button type="button" data-full="assets/img/thermal-1600.webp" data-caption="FreeCAD thermal study · 10 W, fan fitted, ~38 °C enclosure">
+              <span class="rail-num">05</span>
+              <img src="assets/img/thermal-1600.webp" width="1600" height="915" alt="Thermal simulation of the housing" loading="lazy">
+              <figcaption><b>Thermal</b><span>FreeCAD</span></figcaption>
+            </button>
+          </figure>
+          <figure class="rail-item">
+            <button type="button" data-full="assets/img/cad-1400.webp" data-caption="Housing Rev 3 · OLED, encoder and heatsink lid">
+              <span class="rail-num">06</span>
+              <img src="assets/img/cad-1400.webp" width="1400" height="951" alt="CAD view of the housing" loading="lazy">
+              <figcaption><b>Housing CAD</b><span>Rev 3</span></figcaption>
+            </button>
+          </figure>
+          <figure class="rail-item rail-item--fit">
+            <button type="button" data-full="assets/img/film-poster.webp" data-caption="The power stage up close · from the film">
+              <span class="rail-num">07</span>
+              <img src="assets/img/film-poster.webp" width="1280" height="720" alt="Macro still of the GaN FETs" loading="lazy">
+              <figcaption><b>Macro</b><span>From the film</span></figcaption>
+            </button>
+          </figure>
+        </div>
+      </div>
+      <p class="rail-hint">Scroll, drag, or use the arrows. Click an image for the full frame.</p>
+    </div>
+
+    <dialog class="lightbox" id="lightbox" aria-label="Image viewer">
+      <div class="lb-inner">
+        <button class="lb-close" type="button" id="lb-close" aria-label="Close viewer">✕</button>
+        <figure>
+          <img id="lb-img" src="assets/img/nano-front-1800.webp" alt="">
+          <figcaption><span id="lb-caption">Rev 2 front</span><span>nitride-nano</span></figcaption>
+        </figure>
+      </div>
+    </dialog>
+  </section>
+
+  <!-- ===================== open source ===================== -->
+  <section class="outro" id="open">
+    <div class="wrap">
+      <p class="eyebrow" data-reveal><span class="dash" aria-hidden="true"></span>10 — Open source</p>
+      <h2 data-reveal>It <em>opens.</em></h2>
+      <p class="outro-lede" data-reveal>Schematics, PCB, firmware, housing and the bench notes are in the repository under CERN-OHL-S v2.0. That includes the mistakes — the errata, the rework and the preflight checklist are part of the design, not a footnote. Rev 4 is the current layout; the measured numbers on this page are from Rev 2.</p>
+      <div class="outro-cta" data-reveal>
+        <a class="btn" href="https://github.com/NovaPrime18/nitride-nano" target="_blank" rel="noopener">Hardware and firmware on GitHub
+          <svg width="14" height="10" viewBox="0 0 14 10" fill="none" aria-hidden="true"><path d="M1 5h11M8.6 1.4 12.2 5l-3.6 3.6" stroke="currentColor" stroke-width="1.2"/></svg>
+        </a>
+        <a class="btn btn--ghost" href="https://github.com/NovaPrime18/nitride-nano/blob/main/firmware/BENCH.md" target="_blank" rel="noopener">Read the bench checklist</a>
+      </div>
+
+      <div class="outro-grid" data-reveal>
+        <article class="outro-card">
+          <h3>Hardware</h3>
+          <p>KiCad schematics, six-layer PCB, fabrication data and the printed housing.</p>
+          <a class="arrow" href="https://github.com/NovaPrime18/nitride-nano" target="_blank" rel="noopener">Repository <svg width="12" height="9" viewBox="0 0 14 10" fill="none" aria-hidden="true"><path d="M1 5h11M8.6 1.4 12.2 5l-3.6 3.6" stroke="currentColor" stroke-width="1.2"/></svg></a>
+        </article>
+        <article class="outro-card">
+          <h3>Firmware</h3>
+          <p>Rust on Embassy: CV/CC control, USB-PD, dual INA228 telemetry and the preflight interlock.</p>
+          <a class="arrow" href="https://github.com/NovaPrime18/nitride-nano/tree/main/firmware" target="_blank" rel="noopener">Firmware tree <svg width="12" height="9" viewBox="0 0 14 10" fill="none" aria-hidden="true"><path d="M1 5h11M8.6 1.4 12.2 5l-3.6 3.6" stroke="currentColor" stroke-width="1.2"/></svg></a>
+        </article>
+        <article class="outro-card">
+          <h3>Measurements</h3>
+          <p>The full revision 1 and revision 2 bench tables, with the test setup and the losses.</p>
+          <a class="arrow" href="https://github.com/NovaPrime18/nitride-nano#testing--revision-2-22-%C2%B5h-1-mhz" target="_blank" rel="noopener">Bench data <svg width="12" height="9" viewBox="0 0 14 10" fill="none" aria-hidden="true"><path d="M1 5h11M8.6 1.4 12.2 5l-3.6 3.6" stroke="currentColor" stroke-width="1.2"/></svg></a>
+        </article>
+        <article class="outro-card">
+          <h3>Licence</h3>
+          <p>CERN Open Hardware Licence v2 — strongly reciprocal. Derivatives stay open.</p>
+          <a class="arrow" href="https://ohwr.org/cern_ohl_s_v2.txt" target="_blank" rel="noopener">Read CERN-OHL-S <svg width="12" height="9" viewBox="0 0 14 10" fill="none" aria-hidden="true"><path d="M1 5h11M8.6 1.4 12.2 5l-3.6 3.6" stroke="currentColor" stroke-width="1.2"/></svg></a>
+        </article>
+      </div>
+
+      <p class="licence-note"><b>Colophon.</b> Design, layout, enclosure, thermal study, renders and firmware by Thommy. Type: Archivo, Instrument Serif and JetBrains Mono. Built with KiCad, FreeCAD, Rust and a bench supply. No trackers, no cookie banner, no analytics; the only external request is the film embed, and only when you reach it.</p>
+    </div>
+  </section>
+</main>
+
+<footer class="site-foot">
+  <div class="wrap foot-inner">
+    <span class="foot-brand"><img src="assets/logo-mark.svg" alt="" width="40" height="48"><span>nitride-nano · © <span data-year>2026</span> Thommy<br><span class="small">CERN-OHL-S v2.0 · open hardware</span></span></span>
+    <span class="colophon">A 240 W USB-C PD bench supply in 120 × 57 mm. Built, measured, documented and published — including the parts that did not work.<br><b>Hardware is where the interesting mistakes live.</b></span>
+    <nav class="foot-links" aria-label="Footer">
+      <a href="https://github.com/NovaPrime18/nitride-nano" target="_blank" rel="noopener">GitHub</a>
+      <a href="mailto:novaprime18@gmail.com">Email</a>
+      <a href="#top">Top ↑</a>
+    </nav>
+  </div>
+</footer>
+
+<script src="assets/js/lab.js" defer></script>
+<script src="assets/js/main.js" defer></script>
+</body>
+</html>

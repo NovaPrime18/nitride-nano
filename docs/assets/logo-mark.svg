@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 48" width="40" height="48" role="img" aria-label="nitride-nano">
+  <g fill="none" stroke="#e2b46c" stroke-width="1.25">
+    <ellipse cx="20" cy="24" rx="15.5" ry="6" transform="rotate(-34 20 24)"/>
+    <ellipse cx="20" cy="24" rx="15.5" ry="6" transform="rotate(34 20 24)"/>
+    <ellipse cx="20" cy="24" rx="15.5" ry="6" transform="rotate(90 20 24)"/>
+  </g>
+  <circle cx="20" cy="24" r="2.1" fill="#e2b46c"/>
+  <path d="M20 3.5v4.2M20 40.3v4.2" stroke="#e2b46c" stroke-width="1.25" stroke-linecap="round"/>
+</svg>

@@ -340,16 +340,24 @@ impl Ssd1306Ui {
         // The Iin field is measured by the input INA228 (U9) on the PD bus. That
         // bus now runs from the always-on `+3V3` (the pull-ups were reworked off
         // the TPS26750's LDO), so **U9 answers on an XT90 session too** — show
-        // its reading whenever it is live, whichever input negotiated. The text
-        // fallbacks are only for a genuinely silent monitor:
-        //   `XT90` — no monitor and no controller (a board without the rework);
-        //   `INA!` — a live bus whose monitor is missing (a real fault);
+        // its reading whenever it is live, whichever input negotiated.
+        //
+        // The field follows `ina_held`, not `ina_ok`: a burst of noisy reads on a
+        // loaded converter used to blank the current for a moment, and the
+        // presence watchdog then dropped the poll cadence, so the blank lasted
+        // seconds. While `ina_held` is true the number shown is U9's last good
+        // sample. The text fallbacks are only for a monitor that has really gone:
+        //   `XT90` — no monitor *ever* answered and no controller (a board without
+        //            the pull-up rework), where there is simply nothing to read;
+        //   `INA!` — U9 answered earlier in this power cycle and has since dropped
+        //            off the bus (a real fault, never labelled `XT90`);
         //   `NO PD` — USB-PD is up but no source capabilities were read.
-        if !app.telemetry.ina_ok {
+        if !app.telemetry.ina_held {
+            let lost = app.telemetry.ina_seen || app.pd_bus_alive();
             self.display.draw_str(
                 IN2_VALUE_CLEAR_X,
                 ROW_IN_VALUES,
-                if app.pd_bus_alive() { "INA!" } else { "XT90" },
+                if lost { "INA!" } else { "XT90" },
             );
             return;
         }
@@ -379,7 +387,7 @@ impl Ssd1306Ui {
         // only thing that has to be live. Requiring a negotiated contract here
         // would leave the bar empty on an XT90 session even though U9 is
         // measuring the input current perfectly well.
-        let iin_ma = if app.telemetry.ina_ok {
+        let iin_ma = if app.telemetry.ina_held {
             app.telemetry.iin_ma.max(0) as u32
         } else {
             0
@@ -406,6 +414,12 @@ impl Ssd1306Ui {
     /// Column headers for the output triple, plus the source of the output V/I/P
     /// values: `INA` while the U12 output monitor (R96 shunt) is answering, `ADC`
     /// when they have fallen back to the MCU divider / ISMON path.
+    ///
+    /// The badge follows `out_ina.held`, which is what `display_*` uses, so the
+    /// label always names the source the numbers on the next row actually came
+    /// from. `held` outlasts `ok` by [`crate::board::INA228_DISPLAY_HOLD_MS`] of
+    /// failed reads, so a short burst of bus errors no longer flips a healthy
+    /// monitor to `ADC` and back.
     fn draw_output_header(&mut self, app: &AppState) {
         self.display.draw_str(OUT_COL0_LEFT, ROW_OUT_LABELS, "Vout");
         self.display.draw_str(OUT_COL1_LEFT, ROW_OUT_LABELS, "Iout");
@@ -414,7 +428,11 @@ impl Ssd1306Ui {
         self.display.draw_str(
             OUT_COL2_RIGHT - 3 * FONT_W,
             ROW_OUT_LABELS,
-            if app.telemetry.out_ina.ok { "INA" } else { "ADC" },
+            if app.telemetry.out_ina.held {
+                "INA"
+            } else {
+                "ADC"
+            },
         );
     }
 
@@ -573,7 +591,15 @@ impl Ssd1306Ui {
     /// user sees (the output INA228 when it is live, else the ADC), so the ratio
     /// is only meaningful while both monitors are responding.
     fn draw_efficiency(&mut self, app: &AppState) {
-        let pin_mw = app.telemetry.pin_mw;
+        // The ratio is *derived* from two live measurements, so unlike the raw
+        // channels it is not held: a held input sample and a fresh (or ADC) output
+        // one would be a ratio of two different instants. Either monitor missing
+        // shows `--%` until it answers again.
+        let pin_mw = if app.telemetry.ina_held {
+            app.telemetry.pin_mw
+        } else {
+            0
+        };
         let pout_mw = app.telemetry.display_pout_mw();
 
         let mut buf = [0u8; 8];
@@ -842,7 +868,7 @@ impl Ssd1306Ui {
         self.display
             .draw_str(3 * FONT_W + vin.len() as u8 * FONT_W, 48, "V");
 
-        if app.telemetry.ina_ok {
+        if app.telemetry.ina_held {
             let mut iin_buf = [0u8; 8];
             let iin = fmt_decimal(&mut iin_buf, app.telemetry.iin_ma.unsigned_abs());
             self.display.draw_str(68, 48, "Iin");

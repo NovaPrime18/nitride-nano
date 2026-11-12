@@ -282,6 +282,17 @@ pub struct OutInaTelemetry {
     pub die_temp_c: i32,
     /// True while the most recent U12 reads are succeeding.
     pub ok: bool,
+    /// True while `bus_mv`/`current_ma`/`power_mw` above are still fit to *show*:
+    /// [`Self::ok`], or the monitor went quiet less than
+    /// [`crate::board::INA228_DISPLAY_HOLD_MS`] ago — in which case those fields
+    /// hold its last good sample.
+    ///
+    /// This is a display distinction only. The control and safety paths
+    /// (`control::supply`, `control::sequencer`, `ui::led`) key on [`Self::ok`],
+    /// so a monitor that has stopped answering is never taken as live evidence.
+    /// The screen's V/I/P readout uses `held` — and so does the badge that names
+    /// its source — so a burst of bus errors does not blank the readout.
+    pub held: bool,
 }
 
 /// Filtered analog telemetry snapshot shared with the UI and control loop.
@@ -306,25 +317,36 @@ pub struct Telemetry {
     pub ina_temp_c: i32,
     /// True while the most recent input INA228 reads are succeeding.
     pub ina_ok: bool,
+    /// True while `iin_ma`/`pin_mw`/`vin_mv` are still fit to *show*: [`Self::ina_ok`],
+    /// or the monitor went quiet less than
+    /// [`crate::board::INA228_DISPLAY_HOLD_MS`] ago (the fields then hold its last
+    /// good sample). Display only — see [`OutInaTelemetry::held`].
+    pub ina_held: bool,
+    /// True once the input INA228 has answered at least once since boot.
+    ///
+    /// Distinguishes "this board has no input monitor" (an un-reworked XT90
+    /// session, where `XT90` is the honest label) from "the monitor was there and
+    /// has stopped answering" (a fault, which must not read `XT90`).
+    pub ina_seen: bool,
     /// Output power monitor (U12) reading; see [`OutInaTelemetry`].
     pub out_ina: OutInaTelemetry,
 }
 
 impl Telemetry {
-    /// Output voltage the user should see: the output INA228 when it is live,
-    /// else the ADC divider on `Vsense_REG_OUT`.
+    /// Output voltage the user should see: the output INA228 while it is live (or
+    /// went quiet only moments ago), else the ADC divider on `Vsense_REG_OUT`.
     pub fn display_vout_mv(&self) -> u32 {
-        if self.out_ina.ok {
+        if self.out_ina.held {
             self.out_ina.bus_mv
         } else {
             self.vout_mv
         }
     }
 
-    /// Output current the user should see: the output INA228 when it is live,
-    /// else the ISMON-derived ADC value.
+    /// Output current the user should see: the output INA228 while it is live (or
+    /// went quiet only moments ago), else the ISMON-derived ADC value.
     pub fn display_iout_ma(&self) -> u32 {
-        if self.out_ina.ok {
+        if self.out_ina.held {
             self.out_ina.current_ma.unsigned_abs()
         } else {
             self.iout_ma
@@ -334,7 +356,7 @@ impl Telemetry {
     /// Output power the user should see, matching [`Self::display_vout_mv`] and
     /// [`Self::display_iout_ma`] so the efficiency ratio stays consistent.
     pub fn display_pout_mw(&self) -> u32 {
-        if self.out_ina.ok {
+        if self.out_ina.held {
             self.out_ina.power_mw.unsigned_abs()
         } else {
             self.pout_mw
@@ -374,6 +396,8 @@ impl Default for Telemetry {
             pin_mw: 0,
             ina_temp_c: 25,
             ina_ok: false,
+            ina_held: false,
+            ina_seen: false,
             out_ina: OutInaTelemetry::default(),
         }
     }

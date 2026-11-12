@@ -32,6 +32,14 @@ pub struct InaSense {
     failures: u8,
     last: Ina228Reading,
     next_probe: Instant,
+    /// When the last sample was decoded successfully (`None` before the first).
+    ///
+    /// Drives [`Self::held`], which is what the *screen* uses to decide whether a
+    /// reading is still fit to show. It is deliberately independent of
+    /// [`Self::present`]: the presence watchdog declares the part gone after
+    /// [`FAILURES_BEFORE_STALE`] misses, which is the right call for the control
+    /// loop but far too twitchy for a display that is updating at 16 Hz.
+    last_good: Option<Instant>,
     /// VBUS scale correction applied to this monitor's `bus_mv` (and the power
     /// derived from it): `bus_mv · num / den`. 1/1 for uncalibrated monitors.
     vbus_scale: (u32, u32),
@@ -57,6 +65,7 @@ impl InaSense {
             failures: 0,
             last: Ina228Reading::default(),
             next_probe: Instant::now(),
+            last_good: None,
             vbus_scale,
         }
     }
@@ -114,6 +123,7 @@ impl InaSense {
                 self.failures = 0;
                 self.scale_vbus(&mut reading);
                 self.last = reading;
+                self.last_good = Some(Instant::now());
                 Some(reading)
             }
             None => {
@@ -130,8 +140,32 @@ impl InaSense {
     }
 
     /// True while the most recent reads are succeeding.
+    ///
+    /// The *control* answer: false as soon as [`FAILURES_BEFORE_STALE`] reads miss
+    /// in a row. Use [`Self::held`] for anything the user reads off the screen.
     pub fn is_present(&self) -> bool {
         self.present
+    }
+
+    /// True while this monitor's last sample is still fit to *show*: it decoded
+    /// successfully, and that happened less than
+    /// [`crate::board::INA228_DISPLAY_HOLD_MS`] ago.
+    ///
+    /// This is what keeps the screen off the ADC/fault fallback through a burst of
+    /// bus errors — the numbers published while it is true are the last good
+    /// sample, not the ADC path.
+    pub fn held(&self) -> bool {
+        self.last_good
+            .is_some_and(|t| t.elapsed().as_millis() < crate::board::INA228_DISPLAY_HOLD_MS)
+    }
+
+    /// True once this monitor has produced a sample since boot.
+    ///
+    /// Separates "there is no monitor on this board" (an un-reworked XT90 session,
+    /// where `XT90` is the honest label) from "the monitor was working and has now
+    /// dropped off the bus" (a fault, which must not be labelled `XT90`).
+    pub fn ever_answered(&self) -> bool {
+        self.last_good.is_some()
     }
 
     /// Most recent successful reading (for diagnostics/logging).

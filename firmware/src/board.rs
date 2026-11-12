@@ -1015,6 +1015,25 @@ pub const ADC_SAMPLE_MS: u64 = 2;
 /// 100 ms) makes the displayed values step visibly slower than the screen.
 pub const INA228_POLL_MS: u64 = 60;
 
+/// How long a monitor that has stopped answering keeps its last good sample on
+/// screen, in ms.
+///
+/// The presence watchdog (`sense::ina_sense`) declares a monitor gone after three
+/// consecutive failed reads — ~180 ms at [`INA228_POLL_MS`]. That is the right
+/// latency for the control loop, which must stop treating a silent part as live
+/// evidence, but it is far too twitchy for a 16 Hz display: one short burst of
+/// noisy I2C reads (the PD bus runs across the power stage, and its 4.7 kΩ
+/// pull-ups put fast-mode rise times only just inside the 300 ns budget) used to
+/// flip the whole readout from the monitors to the ADC fallbacks — `Pout INA` →
+/// `Pout ADC` and `Iin 4.2 A` → `Iin XT90` — and leave it there until the next
+/// good read.
+///
+/// So the screen keeps showing the last good sample (flagged as such only in the
+/// log) for this long before it falls back. Two seconds rides out a burst without
+/// hiding a monitor that has genuinely died: after this, the display falls back and
+/// the LED's INA-fault code is what reports the hardware.
+pub const INA228_DISPLAY_HOLD_MS: u64 = 2_000;
+
 /// Read `PB1`/`PB2`/`PB3`/`PB6` back from the GPIO **input** register — the actual
 /// pin level, not the output latch — so a shorted or unsoldered gate-drive line
 /// shows up as a number in the log instead of a mystery.
