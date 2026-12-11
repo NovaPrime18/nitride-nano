@@ -1,18 +1,25 @@
 //! nitride-nano — USB-PD bench power supply firmware (STM32G474, Embassy).
 //!
 //! Structure: this entry point owns all peripherals and runs the cooperative
-//! main loop (input → ADC → sweep/supply tick → EEPROM step). Three Embassy
-//! tasks run alongside it: `ui_task` renders the OLED (initialising the panel
-//! exactly once), `pd_task` owns the USB-PD policy and both INA228 monitors, and
-//! `led_task` drives the status LED. Shared state flows through the `APP_STATE`
-//! mutex and the two I2C bus mutexes in [`nitride_firmware::runtime`]; the lock
-//! order (APP_STATE before either bus, never both buses) documented there is
-//! load-bearing.
+//! main loop (input → ADC → sweep/supply tick → EEPROM step). Four Embassy tasks
+//! run alongside it: `ui_task` renders the OLED (initialising the panel exactly
+//! once), `pd_task` owns the USB-PD policy and both INA228 monitors, `led_task`
+//! drives the status LED, and — on a rev3 board only — `usb::log_console_task`
+//! streams the plain-text log mirror out of the CDC-ACM port. That last one is
+//! purely event-driven and never awaited by the loop: the log macro only pushes
+//! into a bounded ring, so a stuck/slow USB host cannot disturb the tick
+//! contract below. Shared state flows through the `APP_STATE` mutex and the two
+//! I2C bus mutexes in [`nitride_firmware::runtime`]; the lock order (APP_STATE
+//! before either bus, never both buses) documented there is load-bearing.
 //!
 //! Timing contract (do not change without re-tuning the control loop):
 //! input 5 ms, ADC 2 ms, supply tick 1 ms, PD/INA228 60 ms (in `pd_task`, so a
 //! contract change can no longer delay these ticks), EEPROM step every pass,
 //! plus a 100 µs yield at the bottom of the loop.
+//!
+//! The same PA11/PA12 pair carries the USB-FS **CDC-ACM log console** while the
+//! application runs (see `usb.rs`); the ROM bootloader only owns them before the
+//! application starts.
 //!
 //! Reflashing on rev3 is over USB-C, using the STM32G474's built-in ROM USB DFU
 //! bootloader on PA11/PA12. It is entered by a **hardware strap** — hold BOOT0
@@ -53,9 +60,13 @@ use embassy_stm32::timer::simple_pwm::{PwmPin, SimplePwm};
 use embassy_stm32::{bind_interrupts, peripherals, Config, Peri};
 use embassy_sync::mutex::Mutex;
 use embassy_time::{Duration, Instant, Timer};
+use embassy_usb::class::cdc_acm::{CdcAcmClass, State as CdcAcmState};
+use embassy_usb::{Builder as UsbBuilder, Config as UsbConfig};
 use panic_probe as _;
+use static_cell::StaticCell;
 
 use nitride_firmware::board;
+use nitride_firmware::cal;
 use nitride_firmware::control::dac_cc::CcDac;
 use nitride_firmware::control::dac_cv::CvDac;
 use nitride_firmware::control::sequencer::Stage;
@@ -67,17 +78,21 @@ use nitride_firmware::hal::converter_enable::ConverterEnable;
 use nitride_firmware::hal::high_gain::HighGain;
 use nitride_firmware::hal::load_enable::LoadEnable;
 use nitride_firmware::hal::output_switch::OutputSwitch;
+use nitride_firmware::nvs;
 use nitride_firmware::pd::manager::PdManager;
 use nitride_firmware::pd::task::pd_task;
 use nitride_firmware::preflight::Preflight;
 use nitride_firmware::runtime::{APP_STATE, I2C_PD_BUS, I2C_UI_BUS};
 use nitride_firmware::sense::adc_sense::{AdcSense, TelemetryFilter};
 use nitride_firmware::sense::ina_sense::InaSense;
-use nitride_firmware::state::{AppState, EepromUiSnapshot, Fault, MenuScreen};
+use nitride_firmware::state::{
+    AppState, DumpState, EepromUiSnapshot, Fault, MenuScreen, SweepAction, SweepOutcome, SweepPhase,
+};
 use nitride_firmware::ui::input::{AnalogButton, InputEvent, InputHandler};
 use nitride_firmware::ui::led::led_task;
 use nitride_firmware::ui::menu::apply_input;
 use nitride_firmware::ui::task::ui_task;
+use nitride_firmware::{ulog, usb};
 
 bind_interrupts!(struct Irqs {
     // rev3 PD bus (TPS26750 + both INA228s).
@@ -86,6 +101,8 @@ bind_interrupts!(struct Irqs {
     // rev3 UI bus (SSD1306 OLED + config EEPROM).
     I2C4_EV => embassy_stm32::i2c::EventInterruptHandler<peripherals::I2C4>;
     I2C4_ER => embassy_stm32::i2c::ErrorInterruptHandler<peripherals::I2C4>;
+    // rev3 USB-FS device (CDC-ACM log console on PA11/PA12).
+    USB_LP => embassy_stm32::usb::InterruptHandler<peripherals::USB>;
 });
 
 /// Copy the workflow's display-facing fields into the shared state so the UI
@@ -125,7 +142,7 @@ fn log_analog_move(tag: &'static str, btn: &AnalogButton, last_mv: &mut u32, pre
         return;
     }
     let (pressed_mv, released_mv) = btn.thresholds_mv();
-    defmt::info!(
+    ulog::info!(
         "input: {} level {} -> {} mV (pressed={}, thresholds {} / {} mV)",
         tag,
         *last_mv,
@@ -155,12 +172,12 @@ async fn scan_i2c(i2c: &mut I2c<'_, Async, Master>, bus: &'static str) {
         }
         match i2c.write(addr, &[0]).await {
             Ok(()) => {
-                defmt::info!("boot: {} scan: ACK at 0x{:02x}", bus, addr);
+                ulog::info!("boot: {} scan: ACK at 0x{:02x}", bus, addr);
                 found = found.saturating_add(1);
             }
             Err(embassy_stm32::i2c::Error::Nack) => {}
             Err(e) => {
-                defmt::info!(
+                ulog::info!(
                     "boot: {} scan: aborted at 0x{:02x} ({}) - the bus cannot complete a transfer",
                     bus,
                     addr,
@@ -171,7 +188,7 @@ async fn scan_i2c(i2c: &mut I2c<'_, Async, Master>, bus: &'static str) {
         }
     }
     if found == 0 {
-        defmt::info!("boot: {} scan: no device acknowledged", bus);
+        ulog::info!("boot: {} scan: no device acknowledged", bus);
     }
 }
 
@@ -180,15 +197,30 @@ async fn main(spawner: Spawner) {
     let mut config = Config::default();
     config.rcc.mux.adc12sel = mux::Adcsel::SYS;
     config.rcc.mux.adc345sel = mux::Adcsel::SYS;
+    // USB-FS needs a 48 MHz kernel clock and the system clock here is HSI at
+    // 16 MHz, so use HSI48 and trim it from the USB start-of-frame via the CRS.
+    // Nothing else in the clock tree changes: every timing constant in the
+    // firmware is time-based, and the 1 ms control tick is unaffected.
+    config.rcc.hsi48 = Some(Hsi48Config { sync_from_usb: true });
+    config.rcc.mux.clk48sel = mux::Clk48sel::HSI48;
 
     let p = embassy_stm32::init(config);
+
+    // Read the stored calibration fit before anything uses the CV map. The NVS
+    // read is memory-mapped, so it needs no peripheral and cannot conflict with
+    // the flash driver created later. The compiled map (CV_CAL_VALID) always
+    // takes precedence; a stored fit is the fallback for an uncalibrated build.
+    let stored_cal = nvs::read_cal();
+    if let Some(c) = stored_cal {
+        cal::publish_nvs(&c.fit);
+    }
     // Report the *actual* configured clock tree once. The default embassy config
     // for this part is HSI with no PLL, i.e. 16 MHz — every ms/Hz constant in the
     // firmware is time-based, so this is what determines how much CPU a display
     // frame or a control tick can spend.
     {
         let c = embassy_stm32::rcc::clocks(&p.RCC);
-        defmt::info!(
+        ulog::info!(
             "boot: clocks up: hclk={} Hz pclk1={} Hz pclk2={} Hz",
             c.hclk1.to_hertz().map(|h| h.0).unwrap_or(0),
             c.pclk1.to_hertz().map(|h| h.0).unwrap_or(0),
@@ -214,7 +246,7 @@ async fn main(spawner: Spawner) {
     // before anything else can enable the converter.
     dac_cv.set(Value::Bit12Right(board::DAC_MAX_CODE));
     dac_cc.set(Value::Bit12Right(0));
-    defmt::info!("boot: dac parked");
+    ulog::info!("boot: dac parked");
 
     let mut adc1 = Adc::new(p.ADC1);
     adc1.set_resolution(Resolution::BITS12);
@@ -256,24 +288,24 @@ async fn main(spawner: Spawner) {
         // high-impedance joint that collapses under the sampling charge.
         let mut vrefint5 = adc5.enable_vrefint();
         let vrefint5_raw = adc5.blocking_read(&mut vrefint5);
-        defmt::info!(
+        ulog::info!(
             "boot: adc self-test: VREFINT raw: ADC1={} ADC5={} (expect ~1500 each with VREF+ = 3.3 V), internal TS(ADC1) raw={} (must be between the rails)",
             vrefint_raw,
             vrefint5_raw,
             ts_raw
         );
         if !(1_200..=1_800).contains(&vrefint_raw) {
-            defmt::warn!(
+            ulog::warn!(
                 "boot: VREFINT OUT OF RANGE - VREF+ (pin 20) / VDDA (pin 21) is not at 3.3 V or is not connected; every analogue reading AND both DAC outputs are invalid until this is fixed (check those joints, C4/C5 decoupling and the +3V3 rail)"
             );
         }
         if ts_raw == 0 || ts_raw >= 4095 {
-            defmt::warn!(
+            ulog::warn!(
                 "boot: internal temperature sensor is railed too - confirms the ADC does not have a usable reference"
             );
         }
         if !(1_200..=1_800).contains(&vrefint5_raw) && (1_200..=1_800).contains(&vrefint_raw) {
-            defmt::warn!(
+            ulog::warn!(
                 "boot: ADC1 and ADC5 disagree on the internal reference - one ADC instance is damaged rather than the shared analogue supply"
             );
         }
@@ -369,18 +401,25 @@ async fn main(spawner: Spawner) {
     // controller fails fast instead of freezing the executor (and the OLED) for
     // a second.
     //
-    // 400 kHz fast mode, as designed. The rise time is `2.2 · R · C`, so at
-    // fast-mode's 300 ns budget the 4.7 kΩ pull-ups (R31/R32) need the bus
-    // capacitance kept near 30 pF — which is why the margins here are thin and
-    // why a *loaded* converter could corrupt a frame even though an idle one never
-    // did (the INA228 driver rejects a frame whose reserved low nibble is
-    // non-zero; a mangled address byte NACKs). The fix is on the board: 4.7 kΩ →
-    // ~2.2 kΩ halving the rise time, or ~22–33 Ω series resistors at the drivers.
-    // Dropping this bus to 100 kHz also works but is not the default, because the
-    // PD policy is the only thing that pays for it and the real problem is the
-    // edge, not the clock.
+    // **100 kHz, not 400 kHz — deliberately, and this bus only.** The I2C4 UI bus
+    // above keeps its 400 kHz; the OLED never pays for this.
+    //
+    // The rise time is `2.2 · R · C`, and fast mode allows 300 ns: with the 4.7 kΩ
+    // pull-ups (R31/R32) and ~30 pF of trace/device capacitance that lands at
+    // ~310 ns — already at the limit, and longer with any probe or stub. An idle
+    // converter never notices; with one switching 10 A the same edges pick up
+    // enough noise to corrupt a frame, which is why *both* monitors dropped off
+    // this bus only under load (the INA228 driver rejects a frame whose reserved
+    // low nibble is non-zero; a mangled address byte NACKs). Standard mode allows
+    // 1000 ns, so this buys 3× the margin for the one bus that runs next to the
+    // power stage — and it costs almost nothing: two INA228 samples are ~1 ms of
+    // bus time against a 60 ms poll and a 20 ms timeout.
+    //
+    // Lower pull-ups (4.7 kΩ → ~2.2 kΩ, ~145 ns) would make 400 kHz properly legal
+    // here too; raise this back if that swap lands and the monitors stay put under
+    // load.
     let mut i2c_pd_config = I2cConfig::default();
-    i2c_pd_config.frequency = embassy_stm32::time::Hertz::khz(400);
+    i2c_pd_config.frequency = embassy_stm32::time::Hertz::khz(100);
     i2c_pd_config.timeout = Duration::from_millis(20);
 
     // UI bus (I2C4): SSD1306 OLED, plus the CAT24C512 config EEPROM when
@@ -408,7 +447,7 @@ async fn main(spawner: Spawner) {
         let (g, h) = sample_idle(&mut pin_pd_sda);
         (ui_scl_pu, ui_scl_pd, ui_sda_pu, ui_sda_pd, pd_scl_pu, pd_scl_pd, pd_sda_pu, pd_sda_pd) =
             (a, b, c, d, e, f, g, h);
-        defmt::info!(
+        ulog::info!(
             "boot: bus idle levels: UI SCL(PC6) pu={} pd={} SDA(PB7) pu={} pd={} | PD SCL(PC4) pu={} pd={} SDA(PA8) pu={} pd={} (pd=1 => external pull-up present; pu=0 => line held low)",
             ui_scl_pu,
             ui_scl_pd,
@@ -420,19 +459,19 @@ async fn main(spawner: Spawner) {
             pd_sda_pd
         );
         if !ui_scl_pd || !ui_sda_pd {
-            defmt::warn!(
+            ulog::warn!(
                 "boot: UI bus pull-up missing on {} - check R88/R89 (10 kΩ to +3V3) and the OLED/EEPROM sockets",
                 if !ui_scl_pd && !ui_sda_pd { "SCL and SDA" } else if !ui_scl_pd { "SCL" } else { "SDA" }
             );
         }
         if !ui_scl_pu || !ui_sda_pu {
-            defmt::warn!(
+            ulog::warn!(
                 "boot: UI bus line held LOW even with the internal pull-up - solder bridge / short to GND on {}",
                 if !ui_scl_pu && !ui_sda_pu { "SCL and SDA" } else if !ui_scl_pu { "SCL (PC6)" } else { "SDA (PB7)" }
             );
         }
         if !pd_scl_pd || !pd_sda_pd {
-            defmt::info!(
+            ulog::info!(
                 "boot: PD bus pull-ups not powered (expected with no USB-C VBUS: R31/R32 sit on the TPS26750's +3V3_LDO)"
             );
         }
@@ -450,12 +489,13 @@ async fn main(spawner: Spawner) {
         p.I2C2, pin_pd_scl, pin_pd_sda, Irqs, p.DMA1_CH1, p.DMA1_CH2, i2c_pd_config,
     );
     let pd_bus = I2C_PD_BUS.init(Mutex::new(i2c_pd));
-    defmt::info!("boot: i2c up");
+    ulog::info!("boot: i2c up");
 
     let app = AppState::default();
     let app_state = APP_STATE.init(Mutex::new(app));
 
     let mut sweep = SweepController::new();
+    let mut nvs = nvs::init();
     let mut sense = AdcSense::new();
     let mut input = InputHandler::new();
     let mut tele_filter = TelemetryFilter::new();
@@ -555,7 +595,7 @@ async fn main(spawner: Spawner) {
             }
         }
     } else {
-        defmt::info!(
+        ulog::info!(
             "boot: I2C2 has no pull-up power - the TPS26750 and both INA228s cannot answer. Input current/voltage then fall back to the ADC dividers and ISMON. The pull-ups (R31/R32) must sit on +3V3 for the monitors to work on XT90 too; attach a USB-C source to power them through the original +3V3_LDO net"
         );
     }
@@ -590,7 +630,7 @@ async fn main(spawner: Spawner) {
         match res {
             Ok(()) => {
                 if attempt > 0 {
-                    defmt::info!(
+                    ulog::info!(
                         "boot: OLED answered on attempt {}/{} - the panel was still in power-on reset at first contact",
                         attempt + 1,
                         probe_tries
@@ -601,7 +641,7 @@ async fn main(spawner: Spawner) {
             }
             Err(e) => {
                 if attempt + 1 == probe_tries {
-                    defmt::info!(
+                    ulog::info!(
                         "boot: no OLED at 0x{:02x} on the UI bus ({}, {} attempt(s))",
                         board::SSD1306_ADDR,
                         nitride_firmware::drivers::i2c_error_label(e),
@@ -629,6 +669,72 @@ async fn main(spawner: Spawner) {
     // in exactly the session that needs it (monitors dead *and* panel cold).
     let rev3 = ina_detected || oled_ack || (ui_scl_pd && ui_sda_pd);
 
+    // -----------------------------------------------------------------------
+    // USB log console (rev3 only)
+    // -----------------------------------------------------------------------
+    // A USB-FS CDC-ACM device on PA11/PA12 — the only USB pins this part has,
+    // shared with the ROM DFU bootloader (which is only active before the
+    // application starts, so there is no conflict). The text the terminal sees
+    // is mirrored from `ulog`; `defmt`/RTT over SWD is untouched.
+    //
+    // **The `rev3` gate is load-bearing.** On a rev2 board PA11 is the
+    // converter-disable output: claiming the pin as `USB_DM` would drive the
+    // LT8390A's EN/UVLO with USB traffic and leave the rev2 power path
+    // unsupervised — the exact hazard the rev3 gate above exists to prevent.
+    // PA12 was rev2's encoder-B input. So the peripheral is only taken on a board
+    // that matched a rev3 signature; everywhere else both pins keep their reset
+    // state and `ulog::enable()` is never called (one atomic load per log line).
+    //
+    // HSI48, trimmed from USB SOF by the CRS (configured in `main`), is the 48 MHz
+    // USB clock. The 16 MHz system clock and the 1 ms control-loop contract are
+    // unchanged.
+    if rev3 {
+        static USB_CONFIG_DESC: StaticCell<[u8; 256]> = StaticCell::new();
+        static USB_BOS_DESC: StaticCell<[u8; 64]> = StaticCell::new();
+        static USB_MSOS_DESC: StaticCell<[u8; 128]> = StaticCell::new();
+        static USB_CONTROL_BUF: StaticCell<[u8; 128]> = StaticCell::new();
+        static USB_CDC_STATE: StaticCell<CdcAcmState<'static>> = StaticCell::new();
+
+        let mut usb_config = UsbConfig::new(0x1209, 0x0001);
+        usb_config.manufacturer = Some("nitride-nano");
+        usb_config.product = Some("nitride-nano log console");
+        // The 96-bit die UID, so two boards plugged into one host are distinguishable.
+        usb_config.serial_number = Some(embassy_stm32::uid::uid_hex());
+        // The board normally draws power from USB-C or XT90; 500 mA is the most a
+        // full-speed device may declare and keeps a PC-hosted session working.
+        usb_config.max_power = 500;
+
+        // STM32G474 exposes the legacy USB-FS device core (not OTG), so this is
+        // `Driver::new`: the driver owns its packet-memory allocation.
+        let driver = embassy_stm32::usb::Driver::new(p.USB, Irqs, p.PA12, p.PA11);
+        let mut builder = UsbBuilder::new(
+            driver,
+            usb_config,
+            USB_CONFIG_DESC.init([0u8; 256]),
+            USB_BOS_DESC.init([0u8; 64]),
+            USB_MSOS_DESC.init([0u8; 128]),
+            USB_CONTROL_BUF.init([0u8; 128]),
+        );
+        let class = CdcAcmClass::new(
+            &mut builder,
+            USB_CDC_STATE.init(CdcAcmState::new()),
+            usb::MAX_PACKET_SIZE,
+        );
+        // Output only: the receiver is dropped (host input is not read).
+        let (sender, _receiver) = class.split();
+        let device = builder.build();
+
+        // From here on every `ulog::*!` line is also queued for the console. The
+        // handful of lines logged before this point are RTT-only; the USB ring
+        // starts with the boot banner that follows.
+        ulog::enable();
+        spawner.spawn(usb::log_console_task(device, sender)).unwrap();
+        ulog::info!(
+            "boot: USB log console up: CDC-ACM on PA11/PA12, serial {} - open the port to read these lines; SWD/RTT logging is unaffected",
+            embassy_stm32::uid::uid_hex()
+        );
+    }
+
     // One boot-time reading of the encoder switch, so the bench can see both ends
     // of the detection window before pressing anything: released should read
     // ~3300 mV (the 3V3 rail through R64), and a press has to fall below
@@ -638,7 +744,7 @@ async fn main(spawner: Spawner) {
     let mut btn1_boot_mv = 0u32;
     if rev3 {
         enc_boot_mv = adc1.blocking_read(&mut pin_enc_btn) as u32 * board::ADC_VREF_MV / 4096;
-        defmt::info!(
+        ulog::info!(
             "boot: encoder button PB0 (ADC1_IN15) at {} mV - pressed <= {} mV, released >= {} mV",
             enc_boot_mv,
             board::ENC_BTN_PRESSED_MV,
@@ -646,7 +752,7 @@ async fn main(spawner: Spawner) {
         );
         if board::BTN1_ANALOG {
             btn1_boot_mv = adc1.blocking_read(&mut pin_btn1_adc) as u32 * board::ADC_VREF_MV / 4096;
-            defmt::info!(
+            ulog::info!(
                 "boot: BUTT_1 on PA2 (ADC1_IN3, reworked) at {} mV - pressed <= {} mV, released >= {} mV",
                 btn1_boot_mv,
                 board::BTN1_PRESSED_MV,
@@ -658,12 +764,12 @@ async fn main(spawner: Spawner) {
             // i.e. ~13 kΩ to ground on the pad, which a GPIO calls "pressed". Say so
             // once here instead of letting the first `input:` line look like a press,
             // and name both fixes.
-            defmt::warn!(
+            ulog::warn!(
                 "boot: BUTT_1 (PB9) reads low with the button untouched - the pin is stuck below V_IL (~1 V), so the button is dead in firmware. Check the PB9 pad (pin 47) against its neighbours (46/48) and R66; if the pad cannot be repaired, wire the MCU side of R66 to PA2 (ADC1_IN3) and set board::BTN1_ANALOG = true"
             );
         }
     }
-    defmt::info!(
+    ulog::info!(
         "boot: board detect: INA228 U9@0x{:02x}={} U12@0x{:02x}={} | OLED@0x{:02x} ack={} | UI bus pull-ups={} -> rev3 power path {}",
         board::INA228_IN_ADDR,
         ina_in.is_present(),
@@ -675,17 +781,17 @@ async fn main(spawner: Spawner) {
         if rev3 { "ACTIVE" } else { "PARKED (PB1/PB2/PB3/PB6 never driven; output enable refused)" }
     );
     if rev3 && !oled_ack {
-        defmt::warn!(
+        ulog::warn!(
             "boot: rev3 recognised without the display answering - the UI task will keep retrying once the panel is up (check J5 and the module orientation if it never does)"
         );
     }
     if pd_bus_powered && !ina_detected {
-        defmt::warn!(
+        ulog::warn!(
             "boot: I2C2 is pulled up but neither INA228 answered - check the U9/U12 joints and the I2C2 lines (PC4/PA8). Without them, input current/voltage fall back to the ADC dividers and ISMON, which is not how this board is meant to run"
         );
     }
     if ina_detected && !oled_ack {
-        defmt::info!(
+        ulog::info!(
             "boot: INA228s are up without the display answering yet - normal on an XT90 session while the panel is still in its power-on reset, and on USB-C too; the UI task probes it before its one-shot init"
         );
     }
@@ -754,7 +860,7 @@ async fn main(spawner: Spawner) {
     // range-independent — the 0.25 V offset is inside the chip, after the
     // differential — but the *gain* is not, so both are reported here. Which one
     // is live is printed by the `isense:` line with the active range.
-    defmt::info!(
+    ulog::info!(
         "boot: isense zero = {} counts ({} mV); gain {} mV/A at x1, {} mV/A at x10",
         sense.zero_raw(),
         board::ISENSE_ZERO_MV,
@@ -766,11 +872,11 @@ async fn main(spawner: Spawner) {
     // measurement can be checked against the exact numbers the firmware used.
     // rev3 moved the `Q13` gate / `EN/UVLO` disable line from PA11 to PB1 and
     // added the `CNV-EN-LOADEN` (PB3) and `PWR_G` (PB2) stages.
-    defmt::info!(
+    ulog::info!(
         "boot: conv-disable PB1, load-enable PB3 (CNV-EN-LOADEN), pwr_g PB2 (active_high={}), high-gain PB6, CV dac PA4, CC dac PA6",
         board::CONVERTER_DISABLE_ACTIVE_HIGH
     );
-    defmt::info!(
+    ulog::info!(
         "boot: cv map: code0 -> {} mV, code{} -> {} mV (VREF {} mV, R19 {} R20 {} R36 {}) [map: {}]",
         CvDac::vout_at_code_zero_mv(),
         board::DAC_MAX_CODE,
@@ -781,19 +887,30 @@ async fn main(spawner: Spawner) {
         board::CV_SUM_OHM,
         CvDac::map_label()
     );
-    defmt::info!(
-        "boot: cv cal valid={} A={} mV B={} uv/lsb; u12 vbus scale {}/{}; servo enabled={} period={} ms deadband={} mV max_trim={} lsb",
+    ulog::info!(
+        "boot: nvs: {} flash, {} KiB erase pages, run log 128 KiB at 0x0806_0000 (2 x 60 KiB banks + 8 KiB cal)",
+        if nvs.dual_bank() { "dual-bank" } else { "single-bank" },
+        if nvs.dual_bank() { 2 } else { 4 }
+    );
+    ulog::info!(
+        "boot: cv cal source={} valid={} A={} mV B={} uv/lsb (compiled valid={} A={} B={}, NVS points={}); u12 vbus scale {}/{}; servo enabled={} track={} ms deadband={} mV max_trim={} lsb max_step={} lsb",
+        cal::source().label(),
+        cal::valid(),
+        cal::a_mv(),
+        cal::b_uv_per_lsb(),
         board::CV_CAL_VALID,
         board::CV_CAL_A_MV,
         board::CV_CAL_B_UV_PER_LSB,
+        cal::nvs_points(),
         board::INA228_OUT_VBUS_SCALE_NUM,
         board::INA228_OUT_VBUS_SCALE_DEN,
         board::CV_SERVO_ENABLE,
-        board::CV_SERVO_PERIOD_MS,
+        board::CV_SERVO_TRACK_PERIOD_MS,
         board::CV_SERVO_DEADBAND_MV,
-        board::CV_SERVO_MAX_TRIM_LSB
+        board::CV_SERVO_MAX_TRIM_LSB,
+        board::CV_SERVO_MAX_STEP_LSB
     );
-    defmt::info!(
+    ulog::info!(
         "boot: cc ctrl net R48={} R5={} R4={} VREF={} mV; code0 ctrl {} mV (latchoff {}, cold-start {})",
         board::CTRL_SERIES_OHM,
         board::CTRL_VREF_OHM,
@@ -809,7 +926,7 @@ async fn main(spawner: Spawner) {
     // offsets* are 0 until they are re-measured on this board — the rev2 figure
     // (3650 mA) was taken on a different sense node.
     for r in [board::CcRange::LowGain, board::CcRange::HighGain] {
-        defmt::info!(
+        ulog::info!(
             "boot: cc range {:?}: R_eff={} mOhm, ISMON {} mV/A, settable {}..{} mA, sustain {}..{} mA, cold-start {} mA, offset {} mA, set {} mA -> code {} (ctrl {} mV), set {} mA -> code {} (ctrl {} mV)",
             r,
             r.shunt_mohm(),
@@ -831,38 +948,43 @@ async fn main(spawner: Spawner) {
     // Drain the RTT buffer again: the two `cc range` lines above are the
     // longest frames in the banner (~20 arguments each).
     Timer::after(Duration::from_millis(25)).await;
-    defmt::info!(
+    ulog::info!(
         "boot: high-gain switches at iset <= {} mA; UI span {}..{} mA",
         board::HIGH_GAIN_MAX_SET_MA,
         board::CC_SET_MIN_MA,
         board::CC_SET_MAX_MA
     );
     if let Some(range) = board::FORCE_CC_RANGE {
-        defmt::warn!(
+        ulog::warn!(
             "boot: CC range PINNED to {:?} by board::FORCE_CC_RANGE - the setpoint no longer selects the range (only do this with the other range's front end physically disabled, e.g. U7 S1A/S2A lifted); the settable span is {}..{} mA",
             range,
             board::CC_SET_MIN_MA,
             board::CC_SET_MAX_MA
         );
     }
-    defmt::info!(
-        "boot: rev3 load-switch interlock: PWR_G held closed while vout > {} mV; early close={}, disable hold <= {} ms, safe-open {} mA; sense watchdog: > {} mW in with < {}% of it at the output, {} ms confirm",
-        board::OUTPUT_SWITCH_SAFE_VOUT_MV,
+    ulog::info!(
+        "boot: load-switch order: {} (early close={}), PWR_G held closed through a disable while vout > {} mV (hold <= {} ms, safe-open {} mA); sense watchdog: > {} mW in with < {}% of it at the output, {} ms confirm",
+        if board::OUTPUT_SWITCH_EARLY_CLOSE {
+            "load connected during ramp"
+        } else {
+            "ramp first, close PWR_G after the output is up"
+        },
         board::OUTPUT_SWITCH_EARLY_CLOSE,
+        board::OUTPUT_SWITCH_SAFE_VOUT_MV,
         board::OUTPUT_SWITCH_HOLD_MAX_MS,
         board::OUTPUT_SWITCH_SAFE_OPEN_MA,
         board::SENSE_OPEN_MIN_PIN_MW,
         board::SENSE_OPEN_RATIO_PCT,
         board::SENSE_OPEN_CONFIRM_MS
     );
-    defmt::info!(
+    ulog::info!(
         "boot: iout software trip margin {}%; supply snapshot every {} ms",
         board::IOUT_TRIP_MARGIN_PCT,
         board::SUPPLY_LOG_MS
     );
     // The rev3 power-up sequence, so the bench can check the scope against these
     // exact numbers. See `board::OUTPUT_*` and `control::sequencer`.
-    defmt::info!(
+    ulog::info!(
         "boot: output seq: preloaden {} ms, ramp timeout {} ms (reached {}%), switch settle {} ms + verify window {} ms, require_load={} (min {} mA), require_ina={}, discharge {} ms, conv-off {} ms",
         board::OUTPUT_PRELOADEN_MS,
         board::OUTPUT_RAMP_TIMEOUT_MS,
@@ -930,13 +1052,13 @@ async fn main(spawner: Spawner) {
         let mut pf = Preflight::new(pd_bus_powered);
         pf.adc_reference(vrefint_raw, vrefint5_raw, ts_raw);
         let _ = pf.finish();
-        defmt::info!(
+        ulog::info!(
             "preflight: hardware checks skipped (not a rev3 board) - the revision gate parks the output path"
         );
         true
     };
     if preflight_ok {
-        defmt::info!(
+        ulog::info!(
             "preflight: first-enable recipe: no load attached, Vset 5 V, Iset 1 A, then press BTN2 - expect PRE -> RMP -> SWO -> ON, with PB1 low, then PB3 high, and PB2 closing only after the ramp"
         );
     }
@@ -1032,7 +1154,7 @@ async fn main(spawner: Spawner) {
             let levels = (!btn1_pressed, btn2.is_high(), btn3.is_high(), !enc_pressed);
             if levels != last_btn_levels {
                 last_btn_levels = levels;
-                defmt::info!(
+                ulog::info!(
                     "input: btn1={} btn2={} btn3={} enc_btn={} (1=released, 0=pressed) enc_mv={} qei={}",
                     levels.0 as u8,
                     levels.1 as u8,
@@ -1078,13 +1200,13 @@ async fn main(spawner: Spawner) {
                     eeprom_workflow.handle_input(ev);
                 }
                 match ev {
-                    InputEvent::EncBtn => defmt::info!("input: encoder click"),
-                    InputEvent::EncDoubleClick => defmt::info!("input: encoder double click"),
+                    InputEvent::EncBtn => ulog::info!("input: encoder click"),
+                    InputEvent::EncDoubleClick => ulog::info!("input: encoder double click"),
                     _ => {}
                 }
                 apply_input(&mut app, ev);
                 if previous_screen != app.ui.screen && app.ui.screen == MenuScreen::EepromFlash {
-                    defmt::info!("Entered EEPROM flash screen");
+                    ulog::info!("Entered EEPROM flash screen");
                     sync_eeprom_ui(&mut app, &eeprom_workflow);
                 }
             }
@@ -1146,7 +1268,7 @@ async fn main(spawner: Spawner) {
                 t_isense_log = now;
                 let raw = sense.last_i_raw();
                 let zero = sense.zero_raw();
-                defmt::info!(
+                ulog::info!(
                     "isense: raw={} ({} mV) zero={} ({} mV) span={} mV raw_i={} mA filt_i={} mA vout={} mV vset={} mV iset={} mA vin={} mV iin={} mA iout_ina={} mA (ina_ok={}) range={:?}",
                     raw,
                     raw * board::ADC_VREF_MV / 4096,
@@ -1184,7 +1306,7 @@ async fn main(spawner: Spawner) {
                             xchk_vin_pct = pct;
                             let corrected = (board::VBUS_SENSE_NUM as u64 * ina_vin as u64
                                 / adc_vin_mv as u64) as u32;
-                            defmt::info!(
+                            ulog::info!(
                                 "supply: vin divider cross-check: adc={} mV vs input monitor={} mV (adc reads {}% of it) -> for the ADC to agree set board::VBUS_SENSE_NUM = {} mV",
                                 adc_vin_mv,
                                 ina_vin,
@@ -1208,7 +1330,7 @@ async fn main(spawner: Spawner) {
                             xchk_vout_pct = pct;
                             let corrected = (board::VOUT_SENSE_NUM as u64 * ina_vout as u64
                                 / app.telemetry.vout_mv as u64) as u32;
-                            defmt::info!(
+                            ulog::info!(
                                 "supply: vout divider cross-check: adc={} mV vs output monitor={} mV (adc reads {}% of it) -> for the ADC to agree set board::VOUT_SENSE_NUM = {} mV",
                                 app.telemetry.vout_mv,
                                 ina_vout,
@@ -1236,6 +1358,105 @@ async fn main(spawner: Spawner) {
                 &mut pwr_g,
                 &mut high_gain,
             );
+
+            // Mirror the USB dump task's progress into the UI state. The dump
+            // itself runs in the USB task; this only reads its atomic.
+            if app.sweep.action == SweepAction::Dump
+                && app.sweep.phase == SweepPhase::Running
+            {
+                let state = usb::dump_state();
+                app.sweep.dump_state = state;
+                if matches!(
+                    state,
+                    DumpState::Done | DumpState::NoRun | DumpState::Failed
+                ) {
+                    app.sweep.phase = SweepPhase::Done;
+                    app.sweep.outcome = match state {
+                        DumpState::Done => SweepOutcome::Dumped,
+                        DumpState::NoRun => SweepOutcome::NoRun,
+                        _ => SweepOutcome::DumpFailed,
+                    };
+                }
+            }
+        }
+
+        // A finished run hands its RAM log to NVS here: outside the APP_STATE
+        // lock, and only after `sweep.tick` has parked the output. The 4 KiB
+        // erase stalls instruction fetch for tens of milliseconds, so this must
+        // never run inside the 1 ms control tick.
+        if sweep.save_pending() {
+            let mut header = sweep.header();
+            if let Some(fit) = sweep.fit() {
+                let applied = cal::publish_nvs(&fit);
+                sweep.set_fit_applied(applied);
+                header = sweep.header();
+                match nvs.save_cal(&fit, Instant::now().as_millis() as u32) {
+                    Ok(_) => ulog::info!(
+                        "run: cal fit stored in NVS ({}; compiled CV_CAL_VALID={})",
+                        if applied {
+                            "applied now"
+                        } else {
+                            "stored only"
+                        },
+                        board::CV_CAL_VALID
+                    ),
+                    Err(e) => ulog::error!("run: cal fit NOT stored: {}", e.label()),
+                }
+            }
+            let saved = nvs.save_run(header, sweep.records());
+            match &saved {
+                Ok(h) => ulog::info!(
+                    "run: NVS save ok: run={} samples={}{}",
+                    h.run_seq,
+                    h.samples,
+                    if h.flags & nvs::HF_TRUNCATED != 0 {
+                        " (truncated)"
+                    } else {
+                        ""
+                    }
+                ),
+                Err(e) => ulog::error!("run: NVS save failed: {}", e.label()),
+            }
+            sweep.finish_save(saved.map(|h| h.run_seq));
+            let mut app = app_state.lock().await;
+            app.sweep.phase = SweepPhase::Done;
+            app.sweep.outcome = sweep.outcome();
+            app.sweep.run_seq = sweep.run_seq();
+        }
+
+        // CAL CLEAR erases the two cal pages and drops the stored fit. It blocks
+        // like the run save, so it also runs outside the control loop.
+        let cal_clear = {
+            let mut app = app_state.lock().await;
+            if app.sweep.cal_clear_request {
+                app.sweep.cal_clear_request = false;
+                true
+            } else {
+                false
+            }
+        };
+        if cal_clear {
+            // The map changes here; keep the stage parked while it happens.
+            {
+                let mut app = app_state.lock().await;
+                app.supply.enabled = false;
+            }
+            let result = nvs.clear_cal();
+            cal::clear_nvs();
+            let mut app = app_state.lock().await;
+            app.sweep.phase = SweepPhase::Done;
+            app.sweep.outcome = if result.is_ok() {
+                SweepOutcome::CalCleared
+            } else {
+                SweepOutcome::SaveFailed
+            };
+            match result {
+                Ok(()) => ulog::info!(
+                    "run: cal pages erased; map source now {}",
+                    cal::source().label()
+                ),
+                Err(e) => ulog::error!("run: cal clear failed: {}", e.label()),
+            }
         }
 
         {

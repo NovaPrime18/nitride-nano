@@ -26,6 +26,8 @@
 //! driving power hardware it cannot measure or supervise — that is the case
 //! worth refusing.
 
+use crate::ulog;
+
 use crate::board;
 
 /// One check's outcome. Kept as a log-free value so callers stay readable.
@@ -103,13 +105,13 @@ impl Preflight {
         };
         self.tally(v);
         match v {
-            Verdict::Pass => defmt::info!(
+            Verdict::Pass => ulog::info!(
                 "preflight: [ ok ] adc reference: VREFINT ADC1={} ADC5={} internal-TS={} (VREF+ = 3.3 V)",
                 vrefint_adc1,
                 vrefint_adc5,
                 ts_raw
             ),
-            _ => defmt::error!(
+            _ => ulog::error!(
                 "preflight: [FAIL] adc reference is not usable: VREFINT ADC1={} ADC5={} (expect ~1200..1800), internal-TS={} (must be inside the rails) - the ADC and BOTH DACs share VREF+/VDDA (U2 pins 20/21) and the analogue ground (exposed pad); with this failed every regulation and protection decision is blind. Reflow VREF+/VDDA/EP before enabling anything",
                 vrefint_adc1,
                 vrefint_adc5,
@@ -128,7 +130,7 @@ impl Preflight {
     pub fn thermistors(&mut self, conv_c: i32, in_c: i32) {
         if !board::NTC_SENSE_ENABLE {
             self.tally(Verdict::Warn);
-            defmt::warn!(
+            ulog::warn!(
                 "preflight: [warn] thermistors NOT supervised (board::NTC_SENSE_ENABLE = false): converter={} C input={} C - there is no over-temperature protection in this build",
                 conv_c,
                 in_c
@@ -143,13 +145,13 @@ impl Preflight {
         };
         self.tally(v);
         match v {
-            Verdict::Pass => defmt::info!(
+            Verdict::Pass => ulog::info!(
                 "preflight: [ ok ] thermistors: converter={} C input={} C (limit {} C)",
                 conv_c,
                 in_c,
                 board::NTC_OVERTEMP_C
             ),
-            _ => defmt::error!(
+            _ => ulog::error!(
                 "preflight: [FAIL] thermistor readings are not plausible: converter={} C input={} C (a failed NTC reads 1000 C) - there would be NO thermal protection. Check the NTC joints and the 3V3 divider, or set board::NTC_SENSE_ENABLE = false for a bench run with no thermistors fitted",
                 conv_c,
                 in_c
@@ -176,10 +178,10 @@ impl Preflight {
         };
         self.tally(v);
         match v {
-            Verdict::Pass => defmt::info!(
+            Verdict::Pass => ulog::info!(
                 "preflight: [ ok ] power-path gate lines read back as driven: PB1=1 (chip disabled) PB2=0 (load open) PB3=0 (bridge parked) PB6=0 (x1 range)"
             ),
-            _ => defmt::error!(
+            _ => ulog::error!(
                 "preflight: [FAIL] power-path gate line readback mismatch: PB1={} PB2={} PB3={} PB6={} (expected 1/0/0/0) - one of those pins is shorted to a rail or not connected, so the three-pin enable sequence cannot be trusted. Check the PB1/PB2/PB3/PB6 joints and Q12/Q7/Q13 before enabling",
                 pb1 as u8,
                 pb2 as u8,
@@ -207,13 +209,13 @@ impl Preflight {
         };
         self.tally(v);
         match v {
-            Verdict::Pass => defmt::info!(
+            Verdict::Pass => ulog::info!(
                 "preflight: [ ok ] input INA228 (U9) present - input over-current/over-voltage backstop active"
             ),
-            Verdict::Skip => defmt::info!(
+            Verdict::Skip => ulog::info!(
                 "preflight: [ -- ] input monitor n/a: the PD bus (I2C2) has no pull-up power, so U9 cannot answer. Input current is NOT software-monitored in this mode; its over-current is left to the source's own limit and the hardware. (After the +3V3 pull-up rework this should not happen - check R31/R32)"
             ),
-            _ => defmt::warn!(
+            _ => ulog::warn!(
                 "preflight: [warn] input INA228 (U9) is not answering on a powered PD bus - check its joints and address straps (0x40); the input over-current/over-voltage backstop is inactive"
             ),
         }
@@ -232,13 +234,13 @@ impl Preflight {
         };
         self.tally(v);
         match v {
-            Verdict::Pass => defmt::info!(
+            Verdict::Pass => ulog::info!(
                 "preflight: [ ok ] output INA228 (U12) present - load-switch closure can be verified"
             ),
-            Verdict::Skip => defmt::info!(
+            Verdict::Skip => ulog::info!(
                 "preflight: [ -- ] output monitor n/a: the PD bus (I2C2) has no pull-up power, so U12 cannot answer. Displayed output current falls back to ISMON, and the load switch is confirmed by output voltage alone instead of by U12's shunt current. (After the +3V3 pull-up rework this should not happen - check R31/R32)"
             ),
-            _ => defmt::warn!(
+            _ => ulog::warn!(
                 "preflight: [warn] output INA228 (U12) is not answering on a powered PD bus (0x44) - check its joints and straps. On USB-C the sequencer will refuse to close the load switch (OUTPUT_SWITCH_REQUIRE_INA); on XT90 it still enables and confirms the switch by voltage alone"
             ),
         }
@@ -263,8 +265,8 @@ impl Preflight {
         };
         self.tally(v);
         match v {
-            Verdict::Pass => defmt::info!("preflight: [ ok ] TPS26750 USB-PD controller present"),
-            _ => defmt::info!(
+            Verdict::Pass => ulog::info!("preflight: [ ok ] TPS26750 USB-PD controller present"),
+            _ => ulog::info!(
                 "preflight: [ -- ] no TPS26750 answering - USB-C VBUS not attached (XT90/DC input, a first-class mode: the INA228s stay in use and only USB-PD is unavailable) or the controller is dead. Attach a USB-C source any time to bring USB-PD up; a controller that answers and then drops is reported at runtime (LED code 8)"
             ),
         }
@@ -279,7 +281,7 @@ impl Preflight {
     pub fn input_voltage(&mut self, vin_mv: u32, vin_is_measured: bool) {
         if !vin_is_measured {
             self.tally(Verdict::Warn);
-            defmt::warn!(
+            ulog::warn!(
                 "preflight: [warn] input voltage cannot be measured (no input monitor and no ADC fallback) - the converter cannot start until an input is attached"
             );
             return;
@@ -293,16 +295,16 @@ impl Preflight {
         };
         self.tally(v);
         match v {
-            Verdict::Pass => defmt::info!(
+            Verdict::Pass => ulog::info!(
                 "preflight: [ ok ] input voltage {} mV (design max {} mV)",
                 vin_mv,
                 board::VIN_MAX_MV
             ),
-            Verdict::Warn => defmt::warn!(
+            Verdict::Warn => ulog::warn!(
                 "preflight: [warn] input voltage is only {} mV - attach the XT90/DC feed or a USB-C source; an enable will fail to reach the setpoint",
                 vin_mv
             ),
-            Verdict::Fail => defmt::error!(
+            Verdict::Fail => ulog::error!(
                 "preflight: [FAIL] input voltage {} mV exceeds the {} mV design maximum - DO NOT enable; remove the input or fix the source first",
                 vin_mv,
                 board::VIN_MAX_MV
@@ -322,11 +324,11 @@ impl Preflight {
         };
         self.tally(v);
         match v {
-            Verdict::Pass => defmt::info!(
+            Verdict::Pass => ulog::info!(
                 "preflight: [ ok ] output node parked at {} mV with the stage off",
                 vout_mv
             ),
-            _ => defmt::warn!(
+            _ => ulog::warn!(
                 "preflight: [warn] output node holds {} mV with the stage off (stale charge or an external source). The sequencer will hold LOADEN low and wait for it to bleed before ramping (or latch OUT TOO HIGH if it never does)",
                 vout_mv
             ),
@@ -336,7 +338,7 @@ impl Preflight {
         // node, which settles around 1.3 V through the sense divider. Seeing ~1 V
         // there is normal, not a bleed fault.
         if (300..3_000).contains(&vout_mv) {
-            defmt::info!(
+            ulog::info!(
                 "preflight: (the {} mV is the parked CV DAC feeding R36/R19 into the unloaded output node - expected with the stage off, not a fault)",
                 vout_mv
             );
@@ -348,9 +350,9 @@ impl Preflight {
     pub fn display(&mut self, present: bool) {
         self.tally(if present { Verdict::Pass } else { Verdict::Warn });
         if present {
-            defmt::info!("preflight: [ ok ] SSD1306 display answering on the UI bus");
+            ulog::info!("preflight: [ ok ] SSD1306 display answering on the UI bus");
         } else {
-            defmt::warn!(
+            ulog::warn!(
                 "preflight: [warn] no SSD1306 on the UI bus - the UI is unavailable (no setpoint, no fault display). Check J5, the R88/R89 pull-ups and the module orientation"
             );
         }
@@ -361,13 +363,13 @@ impl Preflight {
         match opt {
             Some((n_swboot0, n_boot1)) if n_swboot0 && n_boot1 => {
                 self.tally(Verdict::Pass);
-                defmt::info!(
+                ulog::info!(
                     "preflight: [ ok ] option bytes: nSWBOOT0=1 nBOOT1=1 (BOOT0 follows PB8 - USB-DFU strap works)"
                 );
             }
             Some((n_swboot0, n_boot1)) => {
                 self.tally(Verdict::Warn);
-                defmt::warn!(
+                ulog::warn!(
                     "preflight: [warn] option bytes not set for the BOOT0 strap: nSWBOOT0={} nBOOT1={} (need 1/1, FLASH_OPTR 0xFFEFF8AA). USB-DFU entry will not hold; program the option bytes once via SWD",
                     n_swboot0 as u8,
                     n_boot1 as u8
@@ -375,7 +377,7 @@ impl Preflight {
             }
             None => {
                 self.tally(Verdict::Warn);
-                defmt::warn!(
+                ulog::warn!(
                     "preflight: [warn] option bytes could not be read - check FLASH_OPTR (0xFFEFF8AA) manually with STM32CubeProgrammer if USB-DFU is needed"
                 );
             }
@@ -392,7 +394,7 @@ impl Preflight {
         let ok = self.may_enable();
         let passed = self.checks - self.warned - self.failed - self.skipped;
         if ok && self.failed == 0 {
-            defmt::info!(
+            ulog::info!(
                 "preflight: PASS - {}/{} checks, {} not applicable, {} warning(s); converter enable ARMED",
                 passed,
                 self.checks,
@@ -400,14 +402,14 @@ impl Preflight {
                 self.warned
             );
         } else if ok {
-            defmt::warn!(
+            ulog::warn!(
                 "preflight: {} FAILURE(s) but board::PREFLIGHT_BLOCK_ENABLE = false - enabling anyway (bench override), {}/{} other checks passed",
                 self.failed,
                 passed,
                 self.checks
             );
         } else {
-            defmt::error!(
+            ulog::error!(
                 "preflight: FAIL - {}/{} checks failed, {} warning(s). Converter enable BLOCKED until the [FAIL] items above are fixed (override only for a supervised bench run: board::PREFLIGHT_BLOCK_ENABLE = false)",
                 self.failed,
                 self.checks,

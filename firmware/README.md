@@ -15,8 +15,10 @@ Embassy-based Rust firmware for the **STM32G474CEU6** on the nitride-nano pocket
 - **TPS26750** USB-C PD driver (port of `../src/tps26750.cpp`)
 - **Protection**: 60 V / 20 A / 240 W / NTC overtemperature / input OCP-OVP / output-not-reached / output-switch-failed / output-above-setpoint
 - **USB-C reflash** via the STM32G474 ROM USB DFU bootloader (BOOT0 hardware strap, no application code)
+- **USB text log console** (rev3): every log line is mirrored as plain ASCII on a CDC-ACM serial port, so a terminal is enough — `defmt`/RTT over SWD keeps working unchanged; the same port can dump the NVS run log as CSV
 - **First-enable interlock**: a boot self-test (ADC/DAC reference on two ADC instances, thermistor plausibility, gate-line readback, input range, monitors, option bytes) that refuses to enable the converter on any `[FAIL]`, with one actionable `preflight:` log line per check — see [BENCH.md](BENCH.md#0-first-enable-interlock-read-this-first)
 - **CV set accuracy**: a bench-fitted affine CV map (`CV_CAL_*`) plus a ±1-code metrology servo against the ±0.05 % output INA228 — ±20 mV at 20 V over temperature
+- **Calibration runs + NVS log**: `CAL`/`PERF` staircase (5–56 V in 1 V steps, both directions) and continuous ramp profiles, logging at the full output-INA rate. 128 KiB of internal flash holds the last runs (two 60 KiB banks, CRC'd, power-fail safe) plus a ping-pong calibration store; `CFG → NVS DUMP` streams a run as CSV for a 5.5-digit DMM comparison (`analysis/cv_cal/fit_dmm.py`)
 - **Cross-revision safety**: the same binary runs (and cannot damage) a rev2 board — a boot-time probe of the rev3 PD bus gates every rev3-only pin and every output enable
 
 ## Requirements
@@ -91,6 +93,59 @@ there) and its `nSWBOOT0 = 0`, so SWD is the *only* way to reflash a rev2 board
 >   "MCU not in control" into *converter disabled* instead of *converter
 >   floating*.
 
+## USB log console (rev3)
+
+Every line the firmware logs is available **as plain text on the USB-C port**, in
+addition to the binary `defmt` stream over SWD. No ELF file and no host decoder
+are needed: plug the board into any host and open the serial port.
+
+* The board enumerates as a USB CDC-ACM serial device (`1209:0001`,
+  "nitride-nano log console", serial number = the MCU's 96-bit UID).
+* USB-C is the **PD input** port: a PC supplies 5 V and the normal PD
+  negotiation still runs. On an XT90-only session there is no USB host, so the
+  console is simply absent — SWD/RTT is unaffected.
+* Output is line-oriented ASCII, for example
+  `[     1234 ms] INFO  boot: i2c up`; the other levels are `WARN ` and `ERROR`.
+
+```bash
+# Linux
+picocom -b 115200 /dev/ttyACM0      # or: screen /dev/ttyACM0 115200
+# macOS
+screen /dev/tty.usbmodem* 115200
+```
+
+The baud rate is ignored (it is a USB link). Host input is ignored: the console
+is output-only.
+
+### What it costs, and what it does not do
+
+* **Flash/RAM:** measured on the release image, the USB stack adds ~19 KiB and
+  the text rendering another ~37 KiB (mostly the per-log-line `format_args!`
+  tables), for ~56 KiB total — 11 % of the 512 KiB part — and ~10 KiB of static
+  RAM (an 8 KiB line ring plus the USB buffers). See `src/ulog.rs` for the
+  reasoning.
+* **No new timing risk:** the log path only formats into a bounded ring and
+  never awaits; a slow, unplugged or absent host drops the oldest lines instead
+  of stalling the 1 ms control loop. The ring holds ~8 KiB (roughly 40 typical
+  lines, i.e. the boot banner), so a terminal that attaches after boot replays
+  the recent history and then streams live (a `usb: N log line(s) dropped`
+  marker covers any gap). For a guaranteed from-reset capture use SWD/RTT.
+* **RTT is untouched.** `cargo run --release`, `defmt-print` and every existing
+  bench workflow behave exactly as before; both streams run at once.
+* **rev3 only.** On a rev2 board PA11 is the converter-disable line, so the USB
+  peripheral is deliberately never enabled there — see the block in `src/main.rs`.
+* **Attaching a PC does not change the power-path rules.** USB-C is still the
+  input, so the "never unplug USB-C with the output on and a load attached"
+  warning below applies exactly as before.
+* **Panic output** (`panic-probe`) still goes to `defmt`/RTT only.
+* The text stream is not filtered by `DEFMT_LOG`; it always carries
+  INFO/WARN/ERROR.
+* The handful of lines logged **before** the board is recognised as a rev3 (the
+  clock/DAC/ADC self-test at the very top of the boot) are RTT-only.
+* On Linux, ModemManager may open the port and swallow the replay while probing
+  it; if the banner does not appear, add a udev rule
+  (`SUBSYSTEM=="usb", ATTRS{idVendor}=="1209", ENV{ID_MM_DEVICE_IGNORE}="1"`).
+
 ## Cross-revision operation (rev2 ↔ rev3)
 
 The board revisions share almost no MCU pins, so "runs everywhere" has to mean
@@ -161,7 +216,7 @@ firmware running at all (reset, DFU loader, blank chip):
 |--------|-----|-------|
 | PD bus I2C2 SCL/SDA | PC4 / PA8 | TPS26750 (`0x21`) + both INA228s (U9 `0x40`, U12 `0x44`). PC4/PA8 is a valid single-peripheral pin pair, so rev2's SCL bodge is gone |
 | UI bus I2C4 SCL/SDA | PC6 / PB7 | SSD1306 OLED (`0x3C`), and CAT24C512 EEPROM (`0x50`) when JP4/JP5 are bridged (pads 2–3). `R88`/`R89` 10 kΩ pull-ups live on the MCU-side nets |
-| USB DM/DP | PA11 / PA12 | ROM USB DFU bootloader; the only pins with USB_DM/USB_DP. Short-to-VBUS protected through U3's SBU path |
+| USB DM/DP | PA11 / PA12 | ROM USB DFU bootloader (before the application) and the CDC-ACM log console at runtime; the only pins with USB_DM/USB_DP. Short-to-VBUS protected through U3's SBU path. **Never claimed unless the board is recognised as a rev3** (on rev2 PA11 is `Conv-Disable`) |
 | BOOT0 | PB8 | `R59` 357 kΩ → GND, `SW2` → +3V3. Nothing in firmware |
 | CV DAC | PA4 | DAC1 CH1, buffered |
 | CC DAC | PA6 | DAC2 CH1, buffered |
@@ -201,13 +256,16 @@ bare `ON`.
 | Stage | PB1 chip | PB3 `LOADEN` | PB2 `PWR_G` | What is happening |
 |-------|----------|--------------|-------------|-------------------|
 | `Off` | disabled | low | open | All three parked; DACs at minimum output |
-| `Precharge` | **enabled** | low | **closed**¹ | Bridge parked (`TG` gates off, output isolated) while INTVCC/VREF/CTRL settle — and while any stale output charge bleeds below 105 % of the setpoint |
-| `Ramping` | enabled | **high** | closed | `LOADON` asserts, soft-start begins, output rises with the load already connected |
-| `SwitchOn` | enabled | high | closed | Load already connected; confirmation comes from the regulated output plus a live U12 (and from load current, if `OUTPUT_SWITCH_REQUIRE_LOAD` is set), retried for `OUTPUT_SWITCH_VERIFY_MS` |
+| `Precharge` | **enabled** | low | **open** | Bridge parked (`TG` gates off, output isolated) while INTVCC/VREF/CTRL settle — and while any stale output charge bleeds below 105 % of the setpoint |
+| `Ramping` | enabled | **high** | **open**¹ | `LOADON` asserts, soft-start begins, and the output capacitance charges to the setpoint with the load isolated |
+| `SwitchOn` | enabled | high | **closes here** | `PWR_G` closes, connecting the load; confirmation comes from the regulated output plus a live U12 (and from load current, if `OUTPUT_SWITCH_REQUIRE_LOAD` is set), retried for `OUTPUT_SWITCH_VERIFY_MS` |
 | `Running` | enabled | high | closed | Normal CV/CC operation |
 | `Disabling` | off after 2 s | low after 1 s | **open once Vout < 5 V** | Unwinds in reverse: bridge parked, then chip off, and `PWR_G` is released only after the output has fallen below `OUTPUT_SWITCH_SAFE_VOUT_MV`. Slow on purpose (bench-observable: `OUTPUT_DISCHARGE_MS` + `OUTPUT_CONV_OFF_MS` = 1 s + 1 s). The output node itself only bleeds through its dividers (seconds — see the stale-charge note below) |
 
-¹ `board::OUTPUT_SWITCH_EARLY_CLOSE` (default `true`) — see the mux note below.
+¹ `board::OUTPUT_SWITCH_EARLY_CLOSE` (default `false`) — see the mux note below.
+Setting it `true` closes `PWR_G` in `Precharge` instead and keeps it closed through
+the ramp, which precharges the load's input capacitance with the output but leaves
+the load connected during the ramp.
 
 Two things make this work, and both are easy to get wrong:
 
@@ -216,19 +274,20 @@ Two things make this work, and both are easy to get wrong:
   A sub-floor current setpoint would therefore command CTRL below latch-off, raise
   `LOADEN`, and start nothing. The sequencer floors the CC command at the range's
   cold-start value (4.5 A at ×1, 450 mA at ×10) for the whole ramp and logs it.
-* **`PWR_G` follows the output, not the script.** `Q5` is in the **return**, so
-  opening it does not disconnect the load from `VOUT`; it only interrupts the
-  return current, and with a load attached the whole return node (`J3.1`, `R96`,
-  the `SENSE_P`/`SENSE_N` taps) is then pulled up to `VOUT` through that load. On
-  rev3 the only low-voltage part on those taps is the `U7` TMUX1574 range mux,
-  whose signal pins are rated **6 V absolute maximum** — its ESD clamp turns the
-  floating return into a current source limited only by the 27 Ω taps, which
-  destroyed two muxes and, with them, the CC loop and every current reading. The
-  firmware cannot see the return node, so it enforces the only safe rule: `PWR_G`
-  is closed whenever the output is above `OUTPUT_SWITCH_SAFE_VOUT_MV` (5 V) —
-  closed before the ramp, released only after the output has fallen. The cost is
-  that the load is present during the ramp, so a load drawing the CC limit settles
-  into CC (`RAMP_CC_SETTLE_MS`) instead of tripping the ramp budget.
+* **`PWR_G` connects the load after the output is precharged.** `Q5` is in the
+  **return**, with the shunt on its ground side: `J3.1` → `Q5` drain → `Q5`
+  source → `R96` (2 mΩ) → GND. Opening it interrupts the load current but does
+  not disconnect the load's positive from `VOUT`. The node that floats is
+  `J3.1` / the Q5 drain; the source side is tied to GND through `R96`, so
+  `SENSE_P`/`SENSE_N`, both INA228 taps and U7's `S1A`/`S2A` stay at ~0 V whether
+  `Q5` is open or closed. The default order keeps `PWR_G` open while the
+  converter ramps the output capacitance to the setpoint, and closes it only in
+  `SwitchOn`. A capacitive load sees a step at that close; setting
+  `OUTPUT_SWITCH_EARLY_CLOSE = true` connects the load before the ramp instead,
+  so its input capacitance precharges with the output. On the way down `PWR_G` is
+  held closed until the output has fallen below `OUTPUT_SWITCH_SAFE_VOUT_MV`,
+  which keeps the load powered through a controlled shutdown rather than
+  hot-disconnecting it at full voltage.
 
 **Why the wait in `Precharge`:** forcing `LOADEN` low turns `TG2` off, which
 *isolates* the output node from the bridge — `BG1`/`BG2` clamp the inductor
@@ -240,15 +299,15 @@ refuses to raise `LOADEN` (and never closes `PWR_G`) while the node sits above
 down. That is also the safety property that matters: **a stale output can never
 be connected to the load at the wrong voltage.**
 
-> **Bench caveat.** That wait keeps `PWR_G` open with the output high, which is
-> exactly the state that exposes the U7 mux if a load is attached — the firmware
-> can see the output voltage but not the floating return node, so it cannot tell
-> whether anything is pulling that node up. Disconnect the load (or remove the
-> external source) before re-enabling onto a charged output. Likewise **never
-> unplug USB-C with the output on and a load attached**: the output capacitors
-> then discharge through the load into the floating return with the MCU already
-> unpowered, which no firmware rule can prevent. The rev4 sense front end removes
-> the hazard; see [`analysis/REV3_SCHEMATIC_AUDIT.md`](analysis/REV3_SCHEMATIC_AUDIT.md).
+> **Bench caveat.** That wait keeps `PWR_G` open with the output high. With a
+> load attached, the load's return (`J3.1`) floats at `VOUT` through the load,
+> but the shunt/mux node (Q5 source) stays at GND through `R96`, so U7 is not
+> exposed — the load simply sees no voltage until the switch closes. Disconnect
+> the load (or remove the external source) before re-enabling onto a charged
+> output anyway: with an external source on the output, the stale-charge wait is
+> what stops the switch from connecting it at the wrong voltage. Likewise
+> **never unplug USB-C with the output on and a load attached**: the MCU loses
+> power with the stage live and cannot sequence the shutdown.
 
 Timings and thresholds are all in [`src/board.rs`](src/board.rs) under
 `OUTPUT_*` / `VOUT_REACHED_PCT` / `VOUT_START_MAX_PCT`, and the boot banner
@@ -444,13 +503,18 @@ bench procedure in [BENCH.md](BENCH.md#8-cv-accuracy-map-calibration--metrology-
    against the output INA228 U12 (±0.05 % VBUS), which is itself cross-checked
    once against a trusted DMM (`board::INA228_OUT_VBUS_SCALE_*`). Removes the
    systematic resistor/reference/DAC-gain errors.
-2. **A metrology servo** (`board::CV_SERVO_*`, in `control::supply`) nudges the
-   CV DAC target by ±1 code per 500 ms until the *measured* output (U12, at the
-   load terminals — fuse/bead drop included) is within a 15 mV deadband of the
-   setpoint. It only acts in settled CV regulation, is frozen during CC,
-   sweeps, ramps and U12 loss, and its authority is clamped to ±64 codes, so
-   it cannot fight the current limit or move the output quickly. Removes DAC
-   INL and temperature drift — the things a fit cannot.
+2. **A metrology servo** (`board::CV_SERVO_*`, in `control::supply`) waits for
+   the output INA228 to report a *quiet* output, then applies the whole
+   correction in one model-based step (`Δtrim = err / B`, where `B` is the
+   µV-per-DAC-code slope), with at most three steps per acquisition and a slow
+   ±2-code / 1 s tracking mode afterwards. It only acts in settled CV
+   regulation, is frozen during CC, sweeps, ramps and U12 loss, and its
+   authority is clamped to ±32 codes, so it cannot fight the current limit or
+   walk the output. Removes DAC INL and temperature drift — the things a fit
+   cannot. A setpoint change now settles in ~0.3–0.8 s instead of the old
+   1-code-per-500 ms walk (5.5 s at 48 V with the uncalibrated map; large
+   up-steps also wait out the ADC's 150 ms telemetry filter before the servo
+   is allowed to start).
 
 Expected end state: ±20 mV at 20 V across temperature (one DAC LSB is 28.8 mV;
 finer than that would need dithering, which is deliberately out of scope).

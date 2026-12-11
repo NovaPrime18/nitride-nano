@@ -13,6 +13,9 @@
 //! - [`drivers`]: I2C device drivers (TPS26750, INA228, SSD1306).
 //! - [`ui`]: buttons/encoder input, menu model, and the OLED task.
 //! - [`eeprom_loader`] / [`eeprom_workflow`]: TPS26750 full-flash EEPROM upload.
+//! - [`ulog`]: every log line, mirrored to `defmt`/RTT **and** to a plain-text
+//!   ring; [`usb`]: the rev3 CDC-ACM serial console that drains that ring, so the
+//!   log is readable from any terminal.
 //!
 //! Reflashing is over USB-C via the STM32G474's ROM USB DFU bootloader, entered
 //! by a BOOT0 hardware strap at reset; there is no in-firmware handoff path. See
@@ -20,14 +23,18 @@
 #![no_std]
 
 pub mod board;
+pub mod cal;
 pub mod control;
 pub mod drivers;
 pub mod eeprom_loader;
 pub mod eeprom_workflow;
 pub mod hal;
+pub mod nvs;
 pub mod pd;
 pub mod preflight;
 pub mod runtime;
 pub mod sense;
 pub mod state;
+pub mod ulog;
+pub mod usb;
 pub mod ui;

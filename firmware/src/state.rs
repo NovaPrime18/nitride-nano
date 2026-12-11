@@ -202,7 +202,12 @@ pub enum StepMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CfgItem {
     EepromWrite,
-    OutputSweep,
+    CalStaircase,
+    CalRamp,
+    PerfStaircase,
+    PerfRamp,
+    NvsDump,
+    CalClear,
 }
 
 impl CfgItem {
@@ -211,52 +216,240 @@ impl CfgItem {
     pub fn label(self) -> &'static str {
         match self {
             CfgItem::EepromWrite => "EEPROM WRITE",
-            CfgItem::OutputSweep => "OUTPUT V SWEEP",
+            CfgItem::CalStaircase => "CAL STAIRCASE",
+            CfgItem::CalRamp => "CAL RAMP",
+            CfgItem::PerfStaircase => "PERF STAIRCASE",
+            CfgItem::PerfRamp => "PERF RAMP",
+            CfgItem::NvsDump => "NVS DUMP",
+            CfgItem::CalClear => "CAL CLEAR",
         }
     }
 }
 
 /// Fullscreen CFG list contents, in display order.
-pub const CFG_ITEMS: [CfgItem; 2] = [CfgItem::EepromWrite, CfgItem::OutputSweep];
+pub const CFG_ITEMS: [CfgItem; 7] = [
+    CfgItem::EepromWrite,
+    CfgItem::CalStaircase,
+    CfgItem::CalRamp,
+    CfgItem::PerfStaircase,
+    CfgItem::PerfRamp,
+    CfgItem::NvsDump,
+    CfgItem::CalClear,
+];
 
 /// Number of CFG rows that fit on screen at once; the list scrolls when
 /// [`CFG_ITEMS`] grows past this.
 pub const CFG_VISIBLE_ROWS: u8 = 4;
 
-/// Lifecycle of the CFG "Output V sweep" option.
+/// What a calibration run does with the CV metrology servo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum RunMode {
+    /// Servo frozen: the log is the raw map (fit input).
+    #[default]
+    Cal = 0,
+    /// Servo enabled on the staircase: the log is the closed-loop result.
+    Perf = 1,
+}
+
+impl RunMode {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Cal),
+            1 => Some(Self::Perf),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cal => "CAL",
+            Self::Perf => "PERF",
+        }
+    }
+}
+
+/// The shape of a calibration run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum RunProfile {
+    /// 1 V steps from 5 V to 56 V and back, with a settle + measure window.
+    #[default]
+    Staircase = 0,
+    /// Preamble step to 5 V, then a continuous up/down ramp.
+    Ramp = 1,
+}
+
+impl RunProfile {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Staircase),
+            1 => Some(Self::Ramp),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Staircase => "STAIR",
+            Self::Ramp => "RAMP",
+        }
+    }
+}
+
+/// What the CFG entry armed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SweepAction {
+    #[default]
+    Run,
+    /// Dump the newest NVS run as CSV over CDC-ACM.
+    Dump,
+    /// Erase the stored calibration fit (revert to compiled/analytic).
+    CalClear,
+}
+
+/// Terminal result of the last run/dump/clear.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SweepOutcome {
+    #[default]
+    None,
+    Complete,
+    Aborted,
+    Fault,
+    NoU12,
+    SaveFailed,
+    Dumped,
+    DumpFailed,
+    NoRun,
+    CalCleared,
+}
+
+impl SweepOutcome {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::Complete => "DONE",
+            Self::Aborted => "ABORT",
+            Self::Fault => "FAULT",
+            Self::NoU12 => "NO U12",
+            Self::SaveFailed => "SAVE ERR",
+            Self::Dumped => "DUMPED",
+            Self::DumpFailed => "DUMP ERR",
+            Self::NoRun => "NO RUN",
+            Self::CalCleared => "CAL CLR",
+        }
+    }
+}
+
+/// Progress of the USB dump half of the sweep state machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum DumpState {
+    #[default]
+    Idle = 0,
+    /// Waiting for a host to open the CDC port.
+    Waiting = 1,
+    /// Streaming records.
+    Active = 2,
+    Done = 3,
+    NoRun = 4,
+    /// The host disconnected mid-dump, or a write failed.
+    Failed = 5,
+}
+
+impl DumpState {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Waiting,
+            2 => Self::Active,
+            3 => Self::Done,
+            4 => Self::NoRun,
+            5 => Self::Failed,
+            _ => Self::Idle,
+        }
+    }
+
+    pub fn code(self) -> u8 {
+        self as u8
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "",
+            Self::Waiting => "WAIT USB",
+            Self::Active => "DUMPING",
+            Self::Done => "DUMPED",
+            Self::NoRun => "NO RUN",
+            Self::Failed => "DUMP ERR",
+        }
+    }
+}
+
+/// Lifecycle of a CFG calibration/utility action.
 ///
-/// `Armed` is entered by selecting the option in the CFG list (which returns to
-/// the Main screen); the encoder button confirms and starts the sweep. `Done`
-/// is the parked end state, dismissed by any button press.
+/// `Armed` is entered by selecting the entry in the CFG list (which returns to
+/// the Main screen); the encoder button confirms. `Saving` is the blocking NVS
+/// write after the output has parked. `Done` is dismissed by any button.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SweepPhase {
     Off,
     Armed,
     Running,
+    Saving,
     Done,
 }
 
-/// User-visible sweep state, mirrored from `control::sweep::SweepController`.
+/// User-visible run state, mirrored from `control::sweep::SweepController`.
 ///
-/// The controller owns the `Instant`-based step timing; only the phase, the
-/// 0-based point index, and the one-shot start request live here so the UI task
-/// can render progress from a plain `AppState` clone.
+/// The controller owns the `Instant`-based timing and the RAM record buffer;
+/// only the values the UI/log needs live here, so the OLED task can render from
+/// a plain `AppState` clone.
 #[derive(Clone, Copy, Debug)]
 pub struct SweepState {
     pub phase: SweepPhase,
-    /// 0-based index of the point currently commanded (`Running`/`Done`).
-    pub index: u8,
-    /// Set by the UI when the encoder button confirms an armed sweep; consumed
-    /// by the controller on the next supply tick.
+    pub action: SweepAction,
+    pub mode: RunMode,
+    pub profile: RunProfile,
+    /// 0-based staircase point (0..103); 0 on the ramp.
+    pub point: u16,
+    /// Staircase steps the run intended (0 on the ramp).
+    pub points: u16,
+    /// 0..100, for the bottom line.
+    pub progress: u8,
+    /// Setpoint currently commanded, for the ramp display.
+    pub v_now_mv: u32,
+    pub direction_up: bool,
+    /// Records captured so far in this run.
+    pub samples: u16,
+    /// Set by the UI when the encoder button confirms an armed action; consumed
+    /// by the controller/main loop on the next tick.
     pub start_request: bool,
+    /// Set by the UI when the encoder button confirms `CAL CLEAR`.
+    pub cal_clear_request: bool,
+    pub dump_state: DumpState,
+    pub outcome: SweepOutcome,
+    /// NVS run sequence of the saved run (0 until saved).
+    pub run_seq: u32,
 }
 
 impl Default for SweepState {
     fn default() -> Self {
         Self {
             phase: SweepPhase::Off,
-            index: 0,
+            action: SweepAction::Run,
+            mode: RunMode::Cal,
+            profile: RunProfile::Staircase,
+            point: 0,
+            points: 0,
+            progress: 0,
+            v_now_mv: 0,
+            direction_up: true,
+            samples: 0,
             start_request: false,
+            cal_clear_request: false,
+            dump_state: DumpState::Idle,
+            outcome: SweepOutcome::None,
+            run_seq: 0,
         }
     }
 }
@@ -280,6 +473,14 @@ pub struct OutInaTelemetry {
     pub power_mw: i32,
     /// INA228 die temperature.
     pub die_temp_c: i32,
+    /// Monotonic sequence number of the last successful U12 read.
+    ///
+    /// The shared telemetry is republished at the PD task's cadence, so the same
+    /// reading stays visible for several 1 ms supply ticks. The CV servo uses
+    /// this counter to tell a genuinely new sample from the previous one: it may
+    /// consume each sample at most once, which is what makes a "measure, correct,
+    /// measure again" loop safe with a 50 ms converter.
+    pub sample_seq: u32,
     /// True while the most recent U12 reads are succeeding.
     pub ok: bool,
     /// True while `bus_mv`/`current_ma`/`power_mw` above are still fit to *show*:
@@ -403,6 +604,36 @@ impl Default for Telemetry {
     }
 }
 
+/// CV metrology-servo phase, published for the run log and the OLED.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum CvServoState {
+    /// Not steering: the static map holds the output.
+    #[default]
+    Idle,
+    /// Settling, then one or more model-based corrections.
+    Acquire,
+    /// Slow drift removal after acquisition.
+    Track,
+}
+
+impl CvServoState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Acquire => "acq",
+            Self::Track => "track",
+        }
+    }
+
+    pub fn code(self) -> u16 {
+        match self {
+            Self::Idle => 0,
+            Self::Acquire => 1,
+            Self::Track => 2,
+        }
+    }
+}
+
 /// Setpoints, slew state, and caps for the programmable output stage.
 #[derive(Clone, Copy, Debug)]
 pub struct SupplyState {
@@ -446,6 +677,10 @@ pub struct SupplyState {
     pub dac_cv_code: u16,
     /// Raw CC DAC code currently programmed, for `supply:` diagnostics.
     pub dac_cc_code: u16,
+    /// Accumulated CV servo trim, in DAC codes (positive raises the output).
+    pub cv_trim_lsb: i16,
+    /// Current CV servo phase.
+    pub cv_servo: CvServoState,
 }
 
 impl Default for SupplyState {
@@ -471,6 +706,8 @@ impl Default for SupplyState {
             cc_range: crate::board::CcRange::LowGain,
             dac_cv_code: board::DAC_MAX_CODE,
             dac_cc_code: 0,
+            cv_trim_lsb: 0,
+            cv_servo: CvServoState::Idle,
         }
     }
 }

@@ -24,6 +24,7 @@
 //! ask "is the DAC pin where the nominal network assumes".
 
 use crate::board;
+use crate::cal;
 
 /// CV setpoint DAC with an open-loop (inverted) voltage→code map derived from
 /// the converter's feedback network, plus code-rate slew limiting.
@@ -45,8 +46,8 @@ impl CvDac {
     /// `CV_FB_REF_MV·(1 + R19/R36 + R19/R20)`; with a bench fit active it is
     /// [`board::CV_CAL_A_MV`] instead.
     pub fn vout_at_code_zero_mv() -> u64 {
-        if board::CV_CAL_VALID {
-            return board::CV_CAL_A_MV as u64;
+        if cal::valid() {
+            return cal::a_mv() as u64;
         }
         let top = board::CV_FB_TOP_OHM as u64;
         let bottom = board::CV_FB_BOTTOM_OHM as u64;
@@ -57,11 +58,11 @@ impl CvDac {
     /// Output voltage (mV) the open-loop map commands for a DAC code. This is
     /// the inverse of [`Self::mv_to_code`], used by the `supply:` diagnostics.
     pub fn code_to_vout_mv(code: u16) -> u32 {
-        if board::CV_CAL_VALID {
+        if cal::valid() {
             // VOUT = A − B·code, kept in µV so the µV-per-LSB slope keeps its
             // resolution; negative targets (large codes) clamp to 0 mV.
-            let a_uv = board::CV_CAL_A_MV as u64 * 1_000;
-            let v_uv = a_uv.saturating_sub(board::CV_CAL_B_UV_PER_LSB as u64 * code as u64);
+            let a_uv = cal::a_mv() as u64 * 1_000;
+            let v_uv = a_uv.saturating_sub(cal::b_uv_per_lsb() as u64 * code as u64);
             return (v_uv / 1_000) as u32;
         }
         let v0 = Self::vout_at_code_zero_mv() as i64;
@@ -73,11 +74,23 @@ impl CvDac {
 
     /// Which map is in force, for the boot banner.
     pub fn map_label() -> &'static str {
-        if board::CV_CAL_VALID {
-            "calibrated (A/B fit)"
-        } else {
-            "analytic (R19/R20/R36)"
+        cal::source().label()
+    }
+
+    /// Output-voltage change per +1 CV DAC code, in microvolts.
+    ///
+    /// The map is inverted (`VOUT = A − B·code`), so this is the magnitude the
+    /// servo uses to turn a voltage error into a code correction. With a bench
+    /// fit active it is the fitted slope; otherwise it is the analytic
+    /// `(R19/R36)·VREF/DAC_MAX_CODE`, which is within ~1 % of the real plant
+    /// (resistor tolerances dominate).
+    pub fn uv_per_lsb() -> u32 {
+        if cal::valid() {
+            return cal::b_uv_per_lsb();
         }
+        let top = board::CV_FB_TOP_OHM as u64;
+        let sum = board::CV_SUM_OHM as u64;
+        ((top * board::DAC_VREF_MV as u64 * 1_000) / (sum * board::DAC_MAX_CODE as u64)) as u32
     }
 
     /// Nominal DAC-pin voltage (mV) for a code, i.e. `VREF·code/DAC_MAX_CODE`.
@@ -140,11 +153,11 @@ impl CvDac {
     /// clamped to the 12-bit range.
     pub fn mv_to_code(&self, vout_mv: u32) -> u16 {
         let max_code = board::DAC_MAX_CODE as u64;
-        if board::CV_CAL_VALID {
-            let a_mv = board::CV_CAL_A_MV as u64;
+        if cal::valid() {
+            let a_mv = cal::a_mv() as u64;
             let mv = (vout_mv as u64).min(a_mv);
             let num = (a_mv - mv) * 1_000;
-            let den = board::CV_CAL_B_UV_PER_LSB as u64;
+            let den = cal::b_uv_per_lsb() as u64;
             // Round to nearest instead of truncating, then clamp to the DAC range.
             return ((num + den / 2) / den).min(max_code) as u16;
         }

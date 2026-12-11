@@ -102,8 +102,12 @@ pub const VBUS_SENSE_NUM: u32 = 69_600; // mV at full scale (200k/10k, 3.3 V ref
 /// 2.5 A).
 ///
 /// The offset is **range independent** (it is inside the chip, after the
-/// differential), but the ×10 mux does step the ISP/ISN common mode by ~87 mV
-/// (`R102`/`R103`), so re-check this in both ranges.
+/// differential), but the ×10 mux does step the ISP/ISN common mode by
+/// `VREF · R102/(R102+R103)` — ~87 mV on rev3 (27 Ω) and ~105 mV on rev4
+/// (33 Ω) — so re-check this in both ranges. The INA241's 35 µA input bias
+/// current also drops ~1.2 mV across the 33 Ω input resistors, a common-mode
+/// shift that should cancel between the two inputs but is worth remembering
+/// when comparing the two ranges.
 ///
 /// MEASURE IT WITH THE OUTPUT **ENABLED** AND NO LOAD. The LT8390A's ISMON
 /// buffer is powered down with the rest of the chip while `EN/UVLO` is low, so
@@ -178,15 +182,24 @@ pub const CV_SLEW_MAX_LSB_PER_TICK: u16 = 4;
 //    authority is clamped, so it can never fight the CC loop, chase a sweep, or
 //    move the output quickly.
 
-/// True once `CV_CAL_A_MV`/`CV_CAL_B_UV_PER_LSB` hold a bench fit for *this
-/// board*. While false, the analytic map above is used and the servo starts
-/// every settle from that (larger) error.
-pub const CV_CAL_VALID: bool = false;
-/// Fitted map: output (mV) commanded at CV DAC code 0 (analytic ≈ 72_400).
-pub const CV_CAL_A_MV: u32 = 72_400;
-/// Fitted map: output change (µV) per +1 CV DAC code (analytic ≈ 28_790; the
-/// map is inverted, so a *positive* slope means larger codes give less Vout).
-pub const CV_CAL_B_UV_PER_LSB: u32 = 28_790;
+/// True once `CV_CAL_A_MV`/`CV_CAL_B_UV_PER_LSB` hold a bench fit for *this*
+/// board. The compiled fit always wins over an NVS-stored fit, so a good
+/// DMM-derived map can never be shadowed by an older on-board fit.
+///
+/// Fitted **2026-12-11** on rev3 with a 20 V PD rail and a 0.5 A electronic
+/// load, from a CAL staircase 5→56→5 V logged to NVS and joined to a Brymen
+/// 5.5-digit DMM (`analysis/cv_cal/fit_dmm.py`). Robust OLS over 50 of the 52
+/// ascending points; the 16 V and 21 V points were rejected because the 20 V
+/// rail puts them in the LT8390A 4-switch band (a local output bump — the
+/// servo handles that, not a linear map). `k = DMM/U12 = 1.000123`.
+pub const CV_CAL_VALID: bool = true;
+/// Fitted map: output (mV) commanded at CV DAC code 0 (analytic ≈ 72_400,
+/// bench fit 72_827).
+pub const CV_CAL_A_MV: u32 = 72_827;
+/// Fitted map: output change (µV) per +1 CV DAC code (analytic ≈ 28_790, bench
+/// fit 28_706; the map is inverted, so a *positive* slope means larger codes
+/// give less Vout).
+pub const CV_CAL_B_UV_PER_LSB: u32 = 28_706;
 
 /// U12 (output INA228) VBUS scale correction, as a rational `bus_mv·num/den`.
 ///
@@ -195,26 +208,76 @@ pub const CV_CAL_B_UV_PER_LSB: u32 = 28_790;
 /// trusted DMM at two or three voltages: `k = DMM/U12`, then enter `k` here
 /// with `num`/`den` integers (e.g. 1.0003 → 10003/10000). Applies to the
 /// output monitor's `bus_mv` (and its derived power) only.
-pub const INA228_OUT_VBUS_SCALE_NUM: u32 = 10_000;
+///
+/// 2026-12-11 bench value: 1.000123 → 10001/10000.
+pub const INA228_OUT_VBUS_SCALE_NUM: u32 = 10_001;
 pub const INA228_OUT_VBUS_SCALE_DEN: u32 = 10_000;
 
 /// Enable the CV metrology servo. Safe to leave on permanently once the map
-/// is calibrated; with the uncalibrated analytic map it still works, it just
-/// exercises the trim clamp until a fit exists.
+/// is calibrated; with the uncalibrated analytic map it still works, the first
+/// correction is just larger (one step instead of a 1-LSB walk).
 pub const CV_SERVO_ENABLE: bool = true;
-/// One servo trim step per period. At least two INA228 conversion cycles
-/// (~50 ms each as configured) so every step is judged on settled readings.
-pub const CV_SERVO_PERIOD_MS: u64 = 500;
-/// Servo stop threshold: no stepping while `|v_set − vout|` is below this.
-/// Just above ½ LSB (14.4 mV): one step moves 28.8 mV, so from outside the
-/// deadband one step always lands inside it — the servo converges and cannot
-/// limit-cycle.
+
+/// Minimum time between a CV DAC change and the first output-INA sample the
+/// servo will trust.
+///
+/// One INA228 update is three 1052 µs conversions at AVG = 16 (~50 ms) and the
+/// PD task publishes it every [`INA228_POLL_MS`] (60 ms). A sample read inside
+/// this window may have been converted before the DAC moved, which would make
+/// the "one-shot" correction chase the old output. 120 ms covers two full
+/// conversion periods plus one poll, so the first judged sample is fully
+/// post-change.
+pub const CV_SERVO_MIN_SETTLE_MS: u64 = 120;
+
+/// Two consecutive fresh output-INA samples whose bus voltage differs by no
+/// more than this are taken as "the output has stopped moving".
+///
+/// The INA228's noise-free resolution is ~1 mV at the present 16× averaging,
+/// so this is several LSB of noise margin, while still being far below the
+/// 28.8 mV DAC step and the 15 mV deadband.
+pub const CV_SERVO_STABLE_MV: u32 = 8;
+
+/// Consecutive quiet samples required before the servo measures the error and
+/// corrects. Two samples mean one full inter-sample interval of quiet, which
+/// rides out the converter's response and a single noisy reading.
+pub const CV_SERVO_STABLE_SAMPLES: u8 = 2;
+
+/// Servo stop threshold: no correction while `|v_set − vout|` is below this.
+///
+/// Just above ½ LSB (14.4 mV): a model-based step rounded to the nearest code
+/// leaves at most ~½ LSB of residual, so one correction from outside the
+/// deadband always lands inside it and the loop cannot limit-cycle.
 pub const CV_SERVO_DEADBAND_MV: u32 = 15;
-/// Total servo authority, in CV DAC codes (64 × 28.8 mV ≈ ±1.84 V). Enough for
-/// drift + INL, far below the supervisor's 105 % overvoltage guard, so even a
-/// lying INA228 cannot walk the output far. When the trim saturates here the
-/// static map needs (re-)calibrating.
-pub const CV_SERVO_MAX_TRIM_LSB: i16 = 64;
+
+/// Maximum model-based corrections in one acquisition (setpoint change, enable,
+/// or a large load-induced error). The first step normally lands inside the
+/// deadband; the second removes the residual if the plant gain was a little
+/// off. A third is allowed only for a very large uncalibrated map error.
+pub const CV_SERVO_MAX_ACQUIRE_STEPS: u8 = 3;
+
+/// Largest CV trim correction applied in one acquisition step, in DAC codes
+/// (24 × 28.8 mV ≈ 0.69 V). Bounds the output transient and the effect of a
+/// single bad INA228 sample; a larger map error is closed over two steps.
+pub const CV_SERVO_MAX_STEP_LSB: i32 = 24;
+
+/// After acquisition, the servo only removes slow drift: at most this many DAC
+/// codes per tracking period. Two codes = 57.6 mV per second, enough for
+/// thermal drift but not enough to chase a load transient.
+pub const CV_SERVO_TRACK_PERIOD_MS: u64 = 1_000;
+pub const CV_SERVO_TRACK_MAX_STEP_LSB: i32 = 2;
+
+/// A correction whose measured output movement is less than this percentage of
+/// the movement the plant model expected is treated as "the output cannot
+/// follow". The typical case is a no-load downward step: the converter cannot
+/// sink, so the node only bleeds through its dividers at ~1 V/s. The servo then
+/// holds the map code instead of winding the trim to its clamp.
+pub const CV_SERVO_STUCK_PCT: u32 = 20;
+
+/// Total servo authority, in CV DAC codes. 32 codes ≈ 0.92 V: enough for the
+/// uncalibrated map error at 56 V (~13 codes), the load-path drop and
+/// temperature drift, but well below the supervisor's 105 % overvoltage guard.
+/// When the trim saturates here the static map needs (re-)calibrating.
+pub const CV_SERVO_MAX_TRIM_LSB: i16 = 32;
 
 /// How often the supply supervisor prints its consolidated `supply:` diagnostic.
 /// One second gives a slow enough scroll to read while still catching a fault or
@@ -539,19 +602,15 @@ pub const HIGH_GAIN_MAX_SET_MA: u32 = 5_000;
 
 /// Pin the CC sense range, ignoring what the setpoint would otherwise pick.
 ///
-/// **Set this to `Some(CcRange::HighGain)` on a rev3 bench board whose range
-/// mux (U7) is suspect.** The ×1 (`LowGain`) path is the one that connects the
-/// mux's `S1A`/`S2A` straight to the output-return shunt taps — the node that
-/// floats to `VOUT` when `Q5` is open and a load is attached, and the one that
-/// destroyed U7. The ×10 (`HighGain`) path reaches the chip through the INA241,
-/// whose inputs are rated −5…110 V, so it survives the float. Pinning the range
-/// keeps the chip on that path even if the setpoint later wants ×1.
-///
-/// **This is only half a fix:** it does not stop the 30 V reaching the mux's
-/// `S1A`/`S2A` pins, because they are tied to the taps whether or not the switch
-/// selects them. It is the pair to the "lift U7 pins 16 and 3" bodge: with those
-/// two pins lifted, `HighGain` is the only path left and this constant makes it
-/// the only path the firmware can ask for. With ×10 pinned the settable span is
+/// **Set this to `Some(CcRange::HighGain)` on a bench board whose range mux
+/// (U7) is suspect.** The ×1 (`LowGain`) path routes the chip's `ISP`/`ISN`
+/// through the mux's `S1A`/`S2A` channel; the ×10 (`HighGain`) path uses the
+/// INA241 and the mux's `S1B`/`S2B` channel. Pinning the range stops the firmware
+/// from asking for the path you do not trust, even if the setpoint later wants
+/// the other one. It does **not** electrically isolate U7's `S1A`/`S2A` pins —
+/// they stay tied to the `SENSE_P`/`SENSE_N` taps either way — so pair it with
+/// the "lift U7 pins 16 and 3" bodge if the mux itself must come out of circuit.
+/// With ×10 pinned the settable span is
 /// [`CcRange::HighGain::set_max_ma`] (5 A), which is the right ceiling for a
 /// 30 V bench run.
 ///
@@ -602,11 +661,11 @@ pub const INA228_OUT_ADDR: u8 = 0x44;
 /// * **Input (U9), R60 = 2 mΩ.** rev2 fitted 8 mΩ here (20 A × 8 mΩ = 160 mV,
 ///   right at the ±163.84 mV `ADCRANGE = 0` limit); rev3 dropped it to 2 mΩ, so
 ///   a full-scale 20 A now develops only 40 mV.
-/// * **Output (U12), R96 = 2 mΩ**, in the load-return path on the connector side
-///   of the output switch Q5. This is the same shunt the LT8390A `ISP/ISN` pair
-///   and the ×10 INA241 front end sense (through the U7 mux), so it is the one
-///   node the CC loop, the output monitor and the sequencer's switch-closed
-///   check all agree on.
+/// * **Output (U12), R96 = 2 mΩ**, in the load-return path on the **ground side**
+///   of the output switch Q5 (`J3.1` → Q5 drain → Q5 source → R96 → GND). This is
+///   the same shunt the LT8390A `ISP/ISN` pair and the ×10 INA241 front end sense
+///   (through the U7 mux), so it is the one node the CC loop, the output monitor
+///   and the sequencer's switch-closed check all agree on.
 pub const INA228_IN_SHUNT_MOHM: u32 = 2;
 pub const INA228_OUT_SHUNT_MOHM: u32 = 2;
 
@@ -899,47 +958,65 @@ pub const OUTPUT_SWITCH_REQUIRE_LOAD: bool = false;
 pub const OUTPUT_SWITCH_REQUIRE_INA: bool = true;
 
 // ---------------------------------------------------------------------------
-// rev3 load-switch / output-node interlock (protects the U7 range mux)
+// output-load switch (Q5 is in the return; the shunt is on its ground side)
 // ---------------------------------------------------------------------------
 //
-// `Q5` is in the output **return**, so opening it does not disconnect the load
-// from `VOUT` — it only interrupts the return current. With a load attached the
-// return node (`J3.1` → `R96` → `PWR_G`) is then pulled up to `VOUT` through the
-// load, and every low-voltage part on that node sees the full output voltage.
+// `Q5` is in the output **return**, but the order is
 //
-// On rev3 the only such part is the U7 TMUX1574 (`S1A`/`S2A` → `R83`/`R98`). Its
-// signal pins are rated **6 V absolute maximum** (5.5 V recommended), and its ESD
-// clamp turns the floating return into a current source limited only by the 27 Ω
-// taps: at 30 V that is ~1 A into a switch rated for ±25 mA. That is what killed
-// two muxes, and with the mux goes the CC loop and every current reading.
+//   J3.1 (load negative) → Q5 drain (pins 3/5) → Q5 source (pins 2/4)
+//   → R96 2 mΩ → GND
 //
-// The firmware cannot measure the return node and cannot tell whether a load is
-// attached, so it enforces the only rule it can: **`PWR_G` is closed whenever the
-// output is above [`OUTPUT_SWITCH_SAFE_VOUT_MV`]**, on the way up and on the way
-// down. The load is therefore connected *before* the ramp and released only after
-// the output has fallen, which keeps the return node at ground throughout.
+// (`EPC2367`: pin 1 = G, 2/4 = S, 3/5 = D). Opening Q5 therefore interrupts the
+// load current but does not disconnect the load's positive from `VOUT`. The node
+// that floats is `J3.1` / the Q5 **drain**; the **source** side is tied to GND
+// through R96, so `SENSE_P`/`SENSE_N` (across R96, through R83/R98), both INA228
+// taps and U7's `S1A`/`S2A` stay at ~0 V whether Q5 is open or closed. The old
+// "floating return pulls the U7 mux up to VOUT" story mixed up `J3.1` with the
+// shunt node; with R96 on the low side that cannot happen. Q5 is a 100 V part
+// and blocks the full output in the off state.
+//
+// The only real choice is **when the load is connected**:
+//
+//   * `OUTPUT_SWITCH_EARLY_CLOSE = false` (default): ramp first, close after the
+//     output is up. The load's return is open during the ramp, so the load sees
+//     no voltage until `Stage::SwitchOn` connects it. A capacitive load then sees
+//     a step at the close (inrush limited only by R96 and the load's ESR).
+//   * `OUTPUT_SWITCH_EARLY_CLOSE = true`: close `PWR_G` in `Stage::Precharge` and
+//     keep it closed through the ramp. The load's input capacitance is precharged
+//     with the output, so there is no step at the end. The cost is that the load
+//     is present for the whole ramp (and an active source on the output would
+//     back-feed through Q5 at 0 V).
+//
+// The disable path holds `PWR_G` closed until the output has fallen below
+// [`OUTPUT_SWITCH_SAFE_VOUT_MV`]. That keeps the load powered through a
+// controlled shutdown instead of hot-disconnecting it at full voltage — a
+// load/connector policy, not a mux-protection rule.
 
-/// Output level above which `PWR_G` must not be open, in mV.
+/// Output level below which `PWR_G` may be released during a disable, in mV.
 ///
-/// 5 V sits below the TMUX1574's 6 V absolute maximum with ~20 % margin, and
-/// above the parked/precharge level, so a normal re-enable never trips it.
+/// This is a hot-disconnect policy: keep the load powered until the output has
+/// fallen to a low level, then release it. It does **not** protect the sense
+/// mux — U7's taps are across R96, which is tied to GND on the source side of Q5.
 pub const OUTPUT_SWITCH_SAFE_VOUT_MV: u32 = 5_000;
 
 /// Close `PWR_G` in [`crate::control::sequencer::Stage::Precharge`], before
 /// `LOADEN` is raised, instead of waiting for the output to reach the setpoint.
 ///
-/// This is the enable-side half of the interlock: the ramp then happens with the
-/// load connected and the return node at ground, so `S1A`/`S2A` never see more
-/// than the shunt drop. The cost is that the load is present during the ramp:
-/// inrush is handled by the CC limit/soft-start, and a load that draws the full
-/// limit settles into CC (accepted via [`RAMP_CC_SETTLE_MS`]) instead of tripping
-/// the ramp budget.
+/// **Default `false`: ramp first, then close.** The converter charges the output
+/// capacitance to the setpoint with the load isolated (`PWR_G` open), and the
+/// sequencer closes `PWR_G` only in [`crate::control::sequencer::Stage::SwitchOn`],
+/// once `Vsense_REG_OUT` has reached [`VOUT_REACHED_PCT`] of the setpoint.
 ///
-/// **Do not leave this on with an active source (a battery) on the output.** The
-/// load would be connected to a 0 V output and would back-feed through `Q5` at
-/// whatever current the source can supply. With the constant `false` the
-/// original ramp-then-close order is restored exactly.
-pub const OUTPUT_SWITCH_EARLY_CLOSE: bool = true;
+/// Setting this `true` connects the load before the ramp instead. The reason to
+/// do that is a **capacitive load**: its input capacitance charges with the
+/// output, so closing Q5 at the setpoint does not dump a step into it. The
+/// return/shunt node is at ground either way (Q5's source is on the R96/GND
+/// side), so this is not needed to protect U7.
+///
+/// **Do not set this `true` with an active source (a battery) on the output.**
+/// The load would be connected to a 0 V output and would back-feed through `Q5`
+/// at whatever current the source can supply.
+pub const OUTPUT_SWITCH_EARLY_CLOSE: bool = false;
 
 /// Longest the load switch is held closed during a disable, waiting for the
 /// output to fall below [`OUTPUT_SWITCH_SAFE_VOUT_MV`].
@@ -954,19 +1031,20 @@ pub const OUTPUT_SWITCH_HOLD_MAX_MS: u64 = 3_000;
 /// Load current below which opening the switch is considered safe even with the
 /// output still up.
 ///
-/// The clamp current the mux would carry is approximately the load current at
-/// `VOUT − 4 V`, so a load drawing less than the switch's ±25 mA rating cannot
-/// damage it. This is an escape hatch for the unloaded/light-load disable: it
-/// releases `PWR_G` immediately instead of waiting out the bleed.
+/// A light load cannot sustain an arc or a meaningful back-feed when the return
+/// is interrupted, so the disable can release `PWR_G` immediately instead of
+/// waiting for the output to bleed. This is an escape hatch for the
+/// unloaded/light-load disable, not a mux limit: U7's taps are across R96 and
+/// stay at GND regardless.
 pub const OUTPUT_SWITCH_SAFE_OPEN_MA: u32 = 20;
 
 /// While disabling: how long the bridge keeps regulating (`LOADEN` high) before
 /// `CNV-EN-LOADEN` is pulled low and the output node is isolated from the bridge.
 ///
-/// With [`OUTPUT_SWITCH_EARLY_CLOSE`] the load switch stays **closed** through
-/// the disable — opening it while the output is still up is what destroys the U7
-/// mux — so the load is powered for this window and then discharges the output
-/// node once `LOADEN` drops.
+/// The load switch stays **closed** through the disable, so the load stays
+/// powered through a controlled shutdown instead of being hot-disconnected at
+/// full voltage. It is opened only after the output has fallen (or the load
+/// current is negligible).
 ///
 /// Both disable delays are deliberately **slow (bench-observable)**: the whole
 /// power-down then takes ~2 s, so the three power-path pins and the output can be
@@ -1178,36 +1256,99 @@ pub const LED_SUBSYSTEM_CODES: bool = true;
 /// code on a perfectly healthy boot.
 pub const LED_SUBSYSTEM_GRACE_MS: u64 = 4_000;
 
-/// CFG menu → "Output V sweep": 32 points evenly spaced from 10 V to 56 V,
-/// inclusive at both ends (31 intervals, ≈1.48 V/step), each held for 2 s
-/// (~64 s total).
+// ---------------------------------------------------------------------------
+// Calibration / characterisation runs + the NVS run log
+// ---------------------------------------------------------------------------
+//
+// The CFG menu starts a run. Two profiles:
+//
+// * **staircase** — 5 V … 56 V in 1 V steps, up then down, 2 s/point;
+// * **ramp** — step to 5 V, hold the preamble, then a linear up/down sweep at
+//   [`RUN_RAMP_MV_PER_S`].
+//
+// And two modes:
+//
+// * **CAL** — the CV metrology servo is frozen, so the log carries the raw
+//   map code and the output INA228 voltage. That is the input to the affine
+//   `VOUT = A − B·code` fit (on the board, and/or against a DMM on the PC).
+// * **PERF** — the servo is enabled on the staircase, so the log shows the
+//   error, trim and settling the servo actually achieved at each setpoint.
+//
+// # NVS layout
+//
+// The top 128 KiB of flash is reserved for the run log; `memory.x` ends the
+// code region at 384 KiB so the linker can never place code there.
+//
+// ```text
+//   0x0806_0000  cal page A     4 KiB  (ping-pong pair: one valid copy always)
+//   0x0806_1000  cal page B     4 KiB
+//   0x0806_2000  log bank A    60 KiB  (one run per bank)
+//   0x0807_1000  log bank B    60 KiB
+//   0x0808_0000  end
+// ```
+//
+// A bank holds a 64-byte header (written *last*, so a power loss leaves the
+// bank invalid) followed by up to [`RUN_MAX_RECORDS`] 32-byte records. The
+// banks alternate: the previous run survives while the next one is written.
+//
+// A normal `dfu-util -D firmware.bin` only erases the pages the image covers,
+// so this region survives a reflash. A full-chip erase wipes it.
+pub const NVS_FLASH_BASE: u32 = 0x0800_0000;
+pub const NVS_CAL_A_OFFSET: u32 = 0x0006_0000;
+pub const NVS_CAL_B_OFFSET: u32 = 0x0006_1000;
+pub const NVS_BANK_A_OFFSET: u32 = 0x0006_2000;
+pub const NVS_BANK_B_OFFSET: u32 = 0x0007_1000;
+/// 60 KiB per bank (15 × 4 KiB pages).
+pub const NVS_BANK_BYTES: u32 = 0x0000_F000;
+/// Erase page size of the STM32G474 flash (the embassy region reports 4 KiB).
+pub const NVS_PAGE_BYTES: u32 = 4_096;
+
+/// First (and last) staircase voltage.
+pub const RUN_START_MV: u32 = 5_000;
+pub const RUN_END_MV: u32 = 56_000;
+pub const RUN_STEP_MV: u32 = 1_000;
+/// Points per direction: 5, 6, … 56 inclusive.
+pub const RUN_STAIR_POINTS: u16 = 52;
+/// Total staircase steps: one ascent and one descent.
+pub const RUN_STAIR_STEPS: u16 = 2 * RUN_STAIR_POINTS;
+
+/// Dwell per staircase point. The first [`RUN_SETTLE_MS`] is skipped and the
+/// remaining [`RUN_MEASURE_MS`] is logged at the U12 cadence.
+pub const RUN_DWELL_MS: u64 = 2_000;
+pub const RUN_SETTLE_MS: u64 = 1_000;
+pub const RUN_MEASURE_MS: u64 = RUN_DWELL_MS - RUN_SETTLE_MS;
+
+/// Ramp rate and preamble hold.
 ///
-/// NOTE: `control::dac_cv::CvDac::mv_to_code` derives its map from the FB
-/// network, whose code-0 output is well above 60 V, so every sweep point is
-/// reached without clamping. `VOUT_MAX_MV` is 60 V, so the supply supervisor's
-/// 105 % overvoltage guard never trips on a sweep.
-pub const SWEEP_START_MV: u32 = 10_000;
-pub const SWEEP_END_MV: u32 = 56_000;
-/// Number of points in one sweep (inclusive of both endpoints).
-pub const SWEEP_POINTS: u8 = 32;
-/// Dwell time per sweep point.
-pub const SWEEP_STEP_MS: u64 = 2_000;
+/// 1 V/s is also the fastest rate a **no-load** output can follow downwards
+/// (the stage cannot sink; the node only bleeds through the FB divider). With
+/// a load, higher rates work — raise this constant and re-run.
+pub const RUN_RAMP_MV_PER_S: u32 = 1_000;
+pub const RUN_PREAMBLE_MS: u64 = 3_000;
 
-/// Sweep efficiency diagnostics: skip this much of each point's dwell before
-/// accumulating anything.
+/// Park the output this long before the preamble step to 5 V.
 ///
-/// The CV DAC slews at [`CV_SLEW_MAX_LSB_PER_TICK`] (4 LSB/ms ≈ 28.8 mV/code).
-/// The worst case is point 0, which starts from the parked code and needs
-/// ~482 ms to reach 10 V; 800 ms also covers the output capacitor and the ADC
-/// telemetry EMA (tau 150 ms). The remaining 1.2 s of the dwell is the
-/// measurement window.
-pub const SWEEP_SETTLE_MS: u64 = 800;
+/// The run starts by disabling the stage so the sequencer sees a discharged
+/// output; the step to 5 V is then a clean 0 → 5 V preamble edge for the DMM
+/// log. With an electronic load this is < 100 ms of discharge; with no load the
+/// node only bleeds at ~1 V/s, so a run started from a high output should be
+/// discharged first (the start log warns).
+pub const RUN_PARK_MS: u64 = 1_500;
 
-/// Accumulation cadence inside the measurement window: one input/output power
-/// pair every interval (a 2 s dwell gives ~60 samples).
-pub const SWEEP_SAMPLE_MS: u64 = 20;
+/// Log cadence. The output INA228 is republished every 60 ms, so this is the
+/// full U12 rate (~16.7 Hz). A 1 V/s ramp then fills ~1750 records.
+pub const RUN_SAMPLE_MS: u64 = 60;
 
-/// A point needs at least this many accepted samples to count toward the sweep's
-/// best/worst summary. Below it the point is still logged but marked invalid, so
-/// a stalled loop or a barely-answering INA228 cannot produce a bogus record.
-pub const SWEEP_MIN_SAMPLES: u16 = 10;
+/// Records a bank can hold: (60 KiB − 64-byte header) / 32 = 1918, capped with
+/// margin. A 1 V/s ramp (105 s × 16.7 Hz ≈ 1750) and the 104-point staircase
+/// (104 × 16 = 1664) both fit.
+pub const RUN_MAX_RECORDS: usize = 1_900;
+
+/// On-device CAL fit gates. A fit outside these is stored in the run summary
+/// but not applied, so a mis-wired probe cannot silently replace a good map.
+pub const RUN_CAL_MIN_POINTS: u16 = 8;
+pub const RUN_CAL_MAX_RESID_MV: u32 = 250;
+pub const RUN_CAL_A_MIN_MV: u32 = 60_000;
+pub const RUN_CAL_A_MAX_MV: u32 = 85_000;
+pub const RUN_CAL_B_MIN_UV: u32 = 20_000;
+pub const RUN_CAL_B_MAX_UV: u32 = 40_000;

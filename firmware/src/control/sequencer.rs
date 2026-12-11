@@ -21,37 +21,50 @@
 //!   bridge drives nothing and INTVCC/VREF/CTRL settle with the load side
 //!   isolated. While here the output node must also bleed down to at most
 //!   [`crate::board::VOUT_START_MAX_PCT`] of the setpoint (see the stale-charge
-//!   note below). With [`crate::board::OUTPUT_SWITCH_EARLY_CLOSE`] `PWR_G` is
-//!   closed here too, at ~0 V, so the load is connected *before* the ramp.
+//!   note below). `PWR_G` stays **open** in the default ramp-then-close order;
+//!   with [`crate::board::OUTPUT_SWITCH_EARLY_CLOSE`] it closes here, at ~0 V,
+//!   so the load is connected before the ramp.
 //! * **Ramping** — `LOADEN` raised; the part soft-starts and the output rises.
-//!   With the load already connected, a load that draws the CC limit settles
-//!   into CC instead of reaching the setpoint, which
-//!   [`crate::board::RAMP_CC_SETTLE_MS`] accepts as a valid ramp.
-//! * **SwitchOn** — output is up; the output INA228 confirms the load is
-//!   connected and drawing. `PWR_G` was already closed, so this stage verifies
-//!   rather than closes.
+//!   In the default order the output capacitance charges to the setpoint with the
+//!   load isolated; `PWR_G` is still open. With early close the load is already
+//!   connected, so a load that draws the CC limit settles into CC instead of
+//!   reaching the setpoint, which [`crate::board::RAMP_CC_SETTLE_MS`] accepts as
+//!   a valid ramp.
+//! * **SwitchOn** — output is up. In the default order `PWR_G` closes here, for
+//!   the first time in the enable, and the output INA228 then confirms the load
+//!   is connected and drawing. With early close it was already closed in
+//!   `Precharge`, so this stage only verifies.
 //! * **Disabling** — `LOADEN` drops, then the chip is shut down; `PWR_G` stays
 //!   closed until the output has fallen below
 //!   [`crate::board::OUTPUT_SWITCH_SAFE_VOUT_MV`].
 //!
-//! # Why `PWR_G` follows the output (rev3 safety net)
+//! # Load-switch order
 //!
-//! `Q5` sits in the output **return**, so opening it does not disconnect the
-//! load from `VOUT` — it only interrupts the return current. With a load
-//! attached the whole return node (`J3.1`, `R96`, the `SENSE_P`/`SENSE_N` taps)
-//! is then pulled up to `VOUT` through that load. On rev3 the only low-voltage
-//! part on those taps is the U7 TMUX1574 range mux, whose signal pins are rated
-//! **6 V absolute maximum**: its ESD clamp turns the floating return into a
-//! current source limited only by the 27 Ω taps, and two muxes were destroyed
-//! that way. The firmware cannot see the return node and cannot tell whether a
-//! load is attached, so it enforces the only safe rule it can: `PWR_G` is closed
-//! whenever the output is above [`crate::board::OUTPUT_SWITCH_SAFE_VOUT_MV`] —
-//! closed before the ramp, released only after the output has fallen.
+//! `Q5` sits in the output **return**, with the shunt on its ground side:
+//! `J3.1` → Q5 drain (3/5) → Q5 source (2/4) → `R96` 2 mΩ → GND. Opening Q5
+//! interrupts the load current but does not disconnect the load's positive from
+//! `VOUT`. The node that floats is `J3.1` / the Q5 **drain**; the source side is
+//! tied to GND through `R96`, so `SENSE_P`/`SENSE_N`, both INA228 taps and U7's
+//! `S1A`/`S2A` stay at ~0 V whether Q5 is open or closed. (The old note that a
+//! floating return pulls U7 to `VOUT` mixed up `J3.1` with the shunt node — with
+//! `R96` on the low side that cannot happen.)
 //!
-//! That rule cannot cover a **USB-C unplug with a load attached**: the output
-//! capacitors then discharge through the load into the floating return with the
-//! MCU already unpowered. Disconnect the load before removing input power, or
-//! fit the rev4 sense front end (see `analysis/REV3_SCHEMATIC_AUDIT.md`).
+//! The default ([`crate::board::OUTPUT_SWITCH_EARLY_CLOSE`] `false`) is
+//! **ramp first, then close**: the converter charges the output capacitance to
+//! the setpoint with `PWR_G` open, and `SwitchOn` then connects the load. A
+//! capacitive load sees a step at that close (inrush through `R96` and the load's
+//! ESR). Setting the constant `true` closes `PWR_G` in `Precharge` and keeps it
+//! closed through the ramp, so the load's input capacitance is precharged with
+//! the output and there is no step — at the cost of the load being present for
+//! the whole ramp.
+//!
+//! The disable path is common to both: `PWR_G` stays closed until the output has
+//! fallen below [`crate::board::OUTPUT_SWITCH_SAFE_VOUT_MV`], which keeps the
+//! load powered through a controlled shutdown rather than hot-disconnecting it at
+//! full voltage. Neither policy can cover a **USB-C unplug with a load attached**:
+//! the MCU loses power with the stage live, and `Q5`'s gate pulldown then opens
+//! the return with the load still connected. Disconnect the load before removing
+//! input power.
 //!
 //! # Why `LOADEN` low does *not* discharge the output
 //!
@@ -67,8 +80,8 @@
 //! That has two consequences the sequencer takes into account:
 //!
 //! * after a high-voltage session the output node holds charge for a while —
-//!   [`Stage::Precharge`] therefore refuses to raise `LOADEN` (and especially
-//!   refuses to close `PWR_G`) while the node sits above ~105 % of the new
+//!   [`Stage::Precharge`] therefore refuses to raise `LOADEN` (and, with early
+//!   close, refuses to close `PWR_G`) while the node sits above ~105 % of the new
 //!   setpoint, otherwise the ramp check would pass on the *stale* voltage and
 //!   `Q5` would connect the load straight into an overvoltage;
 //! * [`Stage::Disabling`] timings are a *settle* window, not a discharge: the
@@ -78,6 +91,8 @@
 //! and returns the pin states, a DAC directive and any fault to latch.
 //! [`crate::control::supply::SupplyController`] owns an instance and applies the
 //! outputs, which keeps the pin ordering in one place and `supply.rs` readable.
+
+use crate::ulog;
 
 use embassy_time::Instant;
 
@@ -90,19 +105,23 @@ pub enum Stage {
     /// Chip disabled, load disconnected, output held down by the parked DAC.
     Off,
     /// Chip enabled, `LOADEN` low: the bridge is parked (TG gates off) while
-    /// the output node bleeds to a safe starting level. With
-    /// [`crate::board::OUTPUT_SWITCH_EARLY_CLOSE`] `PWR_G` also closes here, at
+    /// the output node bleeds to a safe starting level. `PWR_G` stays open in
+    /// the default ramp-then-close order; with
+    /// [`crate::board::OUTPUT_SWITCH_EARLY_CLOSE`] it also closes here, at
     /// ~0 V, so the load is connected before the ramp.
     /// See the module docs for why `LOADEN` low isolates — rather than shorts —
     /// the output node.
     Precharge,
-    /// `LOADEN` high: soft-start, output ramping toward the setpoint.
+    /// `LOADEN` high: soft-start, output ramping toward the setpoint. In the
+    /// default order the output capacitance charges with the load isolated;
+    /// with [`crate::board::OUTPUT_SWITCH_EARLY_CLOSE`] the load is already
+    /// connected and precharges with the output.
     Ramping,
-    /// Output up and the load switch closed: awaiting confirmation that the load
-    /// is actually connected (retried until
+    /// Output up. In the default order `PWR_G` closes here and the output INA228
+    /// confirms the load is connected and drawing (retried until
     /// [`crate::board::OUTPUT_SWITCH_VERIFY_MS`]). With
     /// [`crate::board::OUTPUT_SWITCH_EARLY_CLOSE`] `PWR_G` was already closed in
-    /// `Precharge`, so this stage verifies rather than closes it.
+    /// `Precharge`, so this stage only verifies it.
     SwitchOn,
     /// Verified: converter regulating, load connected.
     Running,
@@ -183,7 +202,10 @@ pub struct Inputs {
     /// ([`crate::board::OUTPUT_SWITCH_EARLY_CLOSE`]) a load that draws the CC
     /// limit holds the output below the setpoint *on purpose*; that is CC
     /// operation, not a failed ramp. The sequencer accepts it once it has
-    /// persisted for [`crate::board::RAMP_CC_SETTLE_MS`].
+    /// persisted for [`crate::board::RAMP_CC_SETTLE_MS`]. With the default
+    /// ramp-then-close order the load is not connected during the ramp, so a
+    /// CC-limited ramp means the converter itself is current-limiting (or the
+    /// current sense is lying) and is **not** accepted as a completed ramp.
     pub cc_limited: bool,
 }
 
@@ -297,10 +319,11 @@ impl Sequencer {
             // Re-arm the ramp budget: it starts when the CV code settles, not now.
             self.ramp_started = None;
         }
-        if matches!(stage, Stage::Precharge | Stage::Ramping) {
-            // A new enable starts with a clean CC-limited clock: the previous
-            // session (or the load during `Disabling`) may have left it running,
-            // and a stale one would declare the new ramp complete at 0 V.
+        if matches!(stage, Stage::Precharge | Stage::Ramping | Stage::SwitchOn) {
+            // A new enable (or the load-switch closure at `SwitchOn`) starts with
+            // a clean CC-limited clock: the previous session, or the ramp's own
+            // capacitor inrush, may have left it running, and a stale one would
+            // declare the next CC event complete immediately.
             self.cc_limited_since = None;
         }
         if stage == Stage::SwitchOn {
@@ -373,7 +396,7 @@ impl Sequencer {
                     // threshold.
                     if !self.waiting_bleed {
                         self.waiting_bleed = true;
-                        defmt::warn!(
+                        ulog::warn!(
                             "output: holding LOADEN low - output node at {} mV is above {}% of vset={} mV (stale charge bleeding, or an external source on the output); PWR_G stays open until it falls. If a load is attached, its return now floats at the output voltage and the U7 S1A/S2A pins (6 V rating) are exposed - disconnect the load or remove the external source",
                             inp.vout_adc_mv,
                             board::VOUT_START_MAX_PCT,
@@ -381,7 +404,7 @@ impl Sequencer {
                         );
                     }
                     if self.elapsed_ms(now) >= board::OUTPUT_BLEED_TIMEOUT_MS {
-                        defmt::warn!(
+                        ulog::warn!(
                             "output: output node never bled down: {} mV still above {}% of vset={} mV after {} ms - an external source may be holding the output up",
                             inp.vout_adc_mv,
                             board::VOUT_START_MAX_PCT,
@@ -394,7 +417,7 @@ impl Sequencer {
                 } else if self.elapsed_ms(now) >= board::OUTPUT_PRELOADEN_MS {
                     if self.waiting_bleed {
                         self.waiting_bleed = false;
-                        defmt::info!(
+                        ulog::info!(
                             "output: node bled down to {} mV (vset={} mV) - starting the ramp",
                             inp.vout_adc_mv,
                             inp.v_set_mv
@@ -406,7 +429,22 @@ impl Sequencer {
             Stage::Ramping => {
                 if !inp.want_on {
                     self.enter_disabling(now);
-                } else if Self::voltage_reached(&inp) || self.cc_sustained(&inp, now) {
+                } else if Self::voltage_reached(&inp)
+                    || (board::OUTPUT_SWITCH_EARLY_CLOSE && self.cc_sustained(&inp, now))
+                {
+                    // With the default ramp-then-close order the load is still
+                    // isolated, so a CC-limited ramp is not a load operating
+                    // point — the output must actually reach the setpoint.
+                    ulog::info!(
+                        "output: ramp complete at {} mV (vset={} mV) - {}",
+                        inp.vout_adc_mv,
+                        inp.v_set_mv,
+                        if board::OUTPUT_SWITCH_EARLY_CLOSE {
+                            "PWR_G was already closed (early close), verifying"
+                        } else {
+                            "closing PWR_G now"
+                        }
+                    );
                     self.enter(Stage::SwitchOn, now);
                 } else {
                     // Start the ramp budget once the CV code has finished walking:
@@ -414,7 +452,7 @@ impl Sequencer {
                     // voltage at all (the slew alone is ~0.8 s to a 48 V setpoint).
                     if self.ramp_started.is_none() && inp.cv_slew_settled {
                         self.ramp_started = Some(now);
-                        defmt::info!(
+                        ulog::info!(
                             "output: CV code settled after {} ms - ramp budget starts now ({} ms, vset={} mV, vout={} mV)",
                             self.elapsed_ms(now),
                             board::OUTPUT_RAMP_TIMEOUT_MS,
@@ -426,7 +464,7 @@ impl Sequencer {
                         // The code walk is bounded, so one that never finishes is a
                         // stuck DAC/map rather than something to wait out.
                         if self.elapsed_ms(now) >= board::OUTPUT_SLEW_GUARD_MS {
-                            defmt::warn!(
+                            ulog::warn!(
                                 "output: OUTPUT FAIL - the CV code never finished slewing within {} ms (vset={} mV): the slew limiter or the setpoint map is stuck",
                                 board::OUTPUT_SLEW_GUARD_MS,
                                 inp.v_set_mv
@@ -437,7 +475,7 @@ impl Sequencer {
                     } else if now.duration_since(self.ramp_started.unwrap_or(now)).as_millis()
                         >= board::OUTPUT_RAMP_TIMEOUT_MS
                     {
-                        defmt::warn!(
+                        ulog::warn!(
                             "output: ramp timeout {} ms after the CV code settled: vout={} mV never reached {}% of vset={} mV (ina_out_ok={}, ctrl/loop may be railed)",
                             board::OUTPUT_RAMP_TIMEOUT_MS,
                             inp.vout_adc_mv,
@@ -469,7 +507,7 @@ impl Sequencer {
                                 // only reached when the platform does not require
                                 // it (`OUTPUT_SWITCH_REQUIRE_INA`); on XT90 the
                                 // monitor is optional by design.
-                                defmt::info!(
+                                ulog::info!(
                                     "output: load switch confirmed by voltage only - output INA228 (U12) is not answering ({})",
                                     if inp.out_ina_expected {
                                         "USB-C side live, board::OUTPUT_SWITCH_REQUIRE_INA = false"
@@ -477,14 +515,14 @@ impl Sequencer {
                                         "XT90/DC input"
                                     }
                                 );
-                                defmt::info!(
+                                ulog::info!(
                                     "output: switch closed and verified after {} ms (voltage only): vout={} mV vset={} mV",
                                     self.elapsed_ms(now),
                                     inp.vout_adc_mv,
                                     inp.v_set_mv
                                 );
                             } else {
-                                defmt::info!(
+                                ulog::info!(
                                     "output: switch closed and verified after {} ms ({} check(s), peak iout {} mA, require_load={}): vout={} mV vset={} mV",
                                     self.elapsed_ms(now),
                                     self.switch_attempts + 1,
@@ -513,7 +551,7 @@ impl Sequencer {
                             if self.switch_check != Some(check) || log_due {
                                 self.switch_check = Some(check);
                                 self.switch_log_at = Some(now);
-                                defmt::warn!(
+                                ulog::warn!(
                                     "output: switch not confirmed yet ({} check(s)) - {}: vout={} mV (vset={} mV), iout={} mA (peak {} mA), ina_ok={}; re-checking for up to {} ms more",
                                     self.switch_attempts,
                                     check.describe(),
@@ -531,7 +569,7 @@ impl Sequencer {
                                 board::OUTPUT_SWITCH_SETTLE_MS + board::OUTPUT_SWITCH_VERIFY_MS;
                             if elapsed >= budget {
                                 match check {
-                                    SwitchCheck::Collapsed => defmt::error!(
+                                    SwitchCheck::Collapsed => ulog::error!(
                                         "output: SWITCH FAIL - the output never stayed up with the load connected: vout={} mV (lowest seen {} mV) below {}% of vset={} mV after {} checks over {} ms",
                                         inp.vout_adc_mv,
                                         self.switch_min_vout_mv,
@@ -540,11 +578,11 @@ impl Sequencer {
                                         self.switch_attempts,
                                         elapsed
                                     ),
-                                    SwitchCheck::InaMissing => defmt::error!(
+                                    SwitchCheck::InaMissing => ulog::error!(
                                         "output: SWITCH FAIL - output INA228 (U12, addr 0x{:02x}) is not answering on a live PD bus, so the load switch cannot be confirmed; set board::OUTPUT_SWITCH_REQUIRE_INA = false on a board with U12 unpopulated",
                                         board::INA228_OUT_ADDR
                                     ),
-                                    SwitchCheck::NoCurrent => defmt::error!(
+                                    SwitchCheck::NoCurrent => ulog::error!(
                                         "output: SWITCH FAIL - output INA228 reads {} mA (peak {} mA over {} checks), below the {} mA threshold: the load switch is not carrying current. board::OUTPUT_SWITCH_REQUIRE_LOAD is true, so the close needs load current; with nothing attached there is none to see, however well the switch closes - set it false (the default) for a no-load bench run.",
                                         inp.out_ina_current_ma,
                                         self.switch_max_ma,
@@ -571,7 +609,7 @@ impl Sequencer {
                 let holding = self.hold_switch(&inp, now);
                 if holding && !self.disable_holding {
                     self.disable_holding = true;
-                    defmt::info!(
+                    ulog::info!(
                         "output: holding PWR_G closed during the disable - output still at {} mV with {} mA of load current; the return node must not float while the output is up (U7 S1A/S2A are rated 6 V)",
                         inp.vout_adc_mv,
                         inp.load_current_ma
@@ -579,7 +617,7 @@ impl Sequencer {
                 }
                 if self.elapsed_ms(now) >= done && !holding {
                     if inp.vout_adc_mv > board::OUTPUT_SWITCH_SAFE_VOUT_MV {
-                        defmt::warn!(
+                        ulog::warn!(
                             "output: releasing PWR_G with the output still at {} mV after {} ms (load current {} mA, safe-open threshold {} mA) - if a load is attached its return now floats at the output voltage and the U7 S1A/S2A pins are exposed; nothing discharged the output inside board::OUTPUT_SWITCH_HOLD_MAX_MS",
                             inp.vout_adc_mv,
                             self.elapsed_ms(now),
@@ -610,7 +648,9 @@ impl Sequencer {
     /// Requires the output to be above
     /// [`crate::board::OUTPUT_RAMP_CC_MIN_PCT`] of the setpoint, so a dead short
     /// (also current-limited, but at 0 V) still fails the ramp. Only meaningful
-    /// with the load switch closed before the ramp — see
+    /// while the load switch is closed — during `SwitchOn`/`Running`, or during
+    /// `Ramping` when [`crate::board::OUTPUT_SWITCH_EARLY_CLOSE`] is set and the
+    /// load is connected before the ramp. See
     /// [`crate::board::RAMP_CC_SETTLE_MS`].
     fn cc_sustained(&self, inp: &Inputs, now: Instant) -> bool {
         let above_floor = inp.vout_adc_mv as u64 * 100
@@ -624,13 +664,14 @@ impl Sequencer {
 
     /// Must `PWR_G` stay closed through this disable tick?
     ///
-    /// The load switch may only be opened once opening it cannot feed the U7
-    /// mux a damaging current: either the output has fallen below
-    /// [`board::OUTPUT_SWITCH_SAFE_VOUT_MV`], or the load current is already
-    /// below [`board::OUTPUT_SWITCH_SAFE_OPEN_MA`] (nothing is holding the return
-    /// node up). [`board::OUTPUT_SWITCH_HOLD_MAX_MS`] bounds the wait so an
-    /// unloaded output — which only bleeds through its dividers — does not hang
-    /// the disable. See the `OUTPUT_SWITCH_*` constants for the why.
+    /// This is a hot-disconnect policy, not a mux-protection rule: U7's taps are
+    /// across `R96`, which is tied to GND on the source side of Q5, so they are
+    /// safe either way. Keep the load connected until the output has fallen below
+    /// [`board::OUTPUT_SWITCH_SAFE_VOUT_MV`], or until the load current is below
+    /// [`board::OUTPUT_SWITCH_SAFE_OPEN_MA`] (nothing is holding the output up).
+    /// [`board::OUTPUT_SWITCH_HOLD_MAX_MS`] bounds the wait so an unloaded output
+    /// — which only bleeds through its dividers — does not hang the disable. See
+    /// the `OUTPUT_SWITCH_*` constants for the why.
     fn hold_switch(&self, inp: &Inputs, now: Instant) -> bool {
         inp.vout_adc_mv > board::OUTPUT_SWITCH_SAFE_VOUT_MV
             && inp.load_current_ma >= board::OUTPUT_SWITCH_SAFE_OPEN_MA
@@ -683,22 +724,22 @@ impl Sequencer {
 
     /// Pin states for the current stage.
     ///
-    /// `PWR_G` follows the output rather than the load-switch script: it is
-    /// closed from `Precharge` onward (see
-    /// [`crate::board::OUTPUT_SWITCH_EARLY_CLOSE`]) and released only once the
-    /// output has fallen below [`crate::board::OUTPUT_SWITCH_SAFE_VOUT_MV`], so
-    /// the return node never floats at the output voltage.
+    /// In the default ramp-then-close order `PWR_G` is open through `Precharge`
+    /// and `Ramping` and closes for the first time in `SwitchOn`, after the
+    /// output capacitance has charged to the setpoint. With
+    /// [`crate::board::OUTPUT_SWITCH_EARLY_CLOSE`] it is closed from `Precharge`
+    /// onward instead. Either way it is released only once the output has fallen
+    /// below [`crate::board::OUTPUT_SWITCH_SAFE_VOUT_MV`], so the load is not
+    /// hot-disconnected at full voltage.
     fn outputs(&self, now: Instant, clamp: bool, fault: Option<Fault>, inp: &Inputs) -> Outputs {
-        // rev3 safety net: `PWR_G` is closed whenever the output is above
-        // `board::OUTPUT_SWITCH_SAFE_VOUT_MV`, so the return node (and the U7
-        // mux pins tied to it) never sees the output voltage. See the
-        // `OUTPUT_SWITCH_*` constants for the failure this prevents.
+        // `PWR_G` policy, see the `OUTPUT_SWITCH_*` constants.
         let early = board::OUTPUT_SWITCH_EARLY_CLOSE;
         let (conv_disable, load_enable, pwr_g) = match self.stage {
             Stage::Off => (true, false, false),
-            // Close before the ramp: the load is connected at ~0 V, so the ramp
-            // then runs with the return held at ground. Keep it open while the
-            // node is above the start limit (stale charge or an external source).
+            // Default: stay open while the output capacitance charges. With early
+            // close: connect the load before the ramp so its input capacitance
+            // precharges with the output. Never close while the node is above the
+            // start limit (stale charge or an external source).
             Stage::Precharge => (false, false, early && !Self::output_too_high(inp)),
             Stage::Ramping => (false, true, early),
             Stage::SwitchOn => (false, true, true),

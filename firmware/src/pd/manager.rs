@@ -7,6 +7,8 @@
 //! the main loop runs one `SupplyController::tick` to actually park the DACs,
 //! and [`PdManager::negotiate`] issues the request.
 
+use crate::ulog;
+
 use embassy_stm32::exti::ExtiInput;
 use embassy_stm32::i2c::{I2c, Master};
 use embassy_stm32::mode::Async;
@@ -271,7 +273,7 @@ impl PdManager {
             if ok {
                 self.probe_failures = 0;
                 if !self.present {
-                    defmt::info!("TPS26750 present");
+                    ulog::info!("TPS26750 present");
                     // Read back the loaded application config once. Without this
                     // a stale EEPROM image shows up only as "EPR does nothing";
                     // with it the log says whether the running image really
@@ -282,14 +284,25 @@ impl PdManager {
                     // its boot/default policy (which has no EPR at all).
                     let mut mode = [0u8; 4];
                     if tps.read_register(i2c, TPS_REG_MODE, &mut mode).await {
-                        defmt::info!("TPS mode: {=[u8]:a}", mode);
+                        // Dual-transport form: the defmt-only `{=[u8]:a}` spec
+                        // cannot be rendered by `core::fmt`, so log the ASCII mode
+                        // name (all four bytes are printable when the config has
+                        // loaded) plus the raw bytes.
+                        ulog::info!(
+                            "TPS mode: {} (0x{:02x}{:02x}{:02x}{:02x})",
+                            core::str::from_utf8(&mode).unwrap_or("non-utf8"),
+                            mode[0],
+                            mode[1],
+                            mode[2],
+                            mode[3]
+                        );
                     }
                     let mut caps = [0u8; 4];
                     if tps
                         .read_register(i2c, TPS_REG_TX_SINK_CAPS, &mut caps)
                         .await
                     {
-                        defmt::info!(
+                        ulog::info!(
                             "TPS config 0x33: hdr=0x{:02x} SPR={} EPR={}",
                             caps[0],
                             caps[0] & 0x07,
@@ -303,7 +316,7 @@ impl PdManager {
                     {
                         let max_v = ((an[4] as u32) | (((an[5] & 0x03) as u32) << 8)) * 50;
                         let max_i = ((an[1] as u32) >> 4) | (((an[2] & 0x3F) as u32) << 4);
-                        defmt::info!(
+                        ulog::info!(
                             "TPS config 0x37: b0=0x{:02x} avs_en={} pps_en={} maxV={} mV maxI={} mA",
                             an[0],
                             an[16] & 1 != 0,
@@ -323,7 +336,7 @@ impl PdManager {
                     // 3V3_EN_PD) asserted: if the controller drops it across an
                     // EPR transition the MCU loses its rail and resets.
                     let gpio_ok = tps.set_gpio_high(i2c, 6).await;
-                    defmt::info!("TPS GPIO6 (3V3_EN_PD) held high: {}", gpio_ok);
+                    ulog::info!("TPS GPIO6 (3V3_EN_PD) held high: {}", gpio_ok);
                     // Normally request a rail straight away. Do NOT enable PPS
                     // here: PPS is prioritised over EPR and caps at 21 V, so
                     // enabling it makes the controller negotiate a PPS contract
@@ -340,7 +353,7 @@ impl PdManager {
                         .map(|(v, _)| v > board::SPR_MAX_MV)
                         .unwrap_or(false);
                     if already_epr {
-                        defmt::info!("PD: controller already in EPR at boot; keeping its rail");
+                        ulog::info!("PD: controller already in EPR at boot; keeping its rail");
                         self.negotiate_pending = false;
                         // Seed the requested rail with the live contract so
                         // Auto-tracking does not immediately see a "different"
@@ -366,7 +379,7 @@ impl PdManager {
             } else {
                 self.probe_failures = self.probe_failures.saturating_add(1);
                 if self.present && self.probe_failures >= TPS_LOST_FAILURES {
-                    defmt::warn!("TPS26750 lost");
+                    ulog::warn!("TPS26750 lost");
                     app.pd_cap_count = 0;
                     self.negotiate_pending = false;
                     self.avs_keepalive = None;
@@ -467,7 +480,7 @@ impl PdManager {
             self.caps_dirty = false;
             for i in 0..app.pd_cap_count as usize {
                 let c = app.pd_caps[i];
-                defmt::info!(
+                ulog::info!(
                     "  cap[{}] {} mV {} mA pps={} avs={}",
                     i,
                     c.voltage_mv,
@@ -477,7 +490,7 @@ impl PdManager {
                 );
             }
             if let Some((spr, epr, last_epr)) = tps.source_cap_header(i2c).await {
-                defmt::info!(
+                ulog::info!(
                     "PD source caps: SPR={} EPR={} last_epr={}",
                     spr,
                     epr,
@@ -489,10 +502,10 @@ impl PdManager {
                     // re-advertises the PDO set, and re-requesting on entry is
                     // what pulled a live 48 V contract back down to the UI preset
                     // (12 V, served by PPS).
-                    defmt::info!("EPR entered ({} EPR PDOs)", epr);
+                    ulog::info!("EPR entered ({} EPR PDOs)", epr);
                     // Re-assert the 3V3 enable through the EPR transition.
                     let gpio_ok = tps.set_gpio_high(i2c, 6).await;
-                    defmt::info!("TPS GPIO6 (3V3_EN_PD) held high: {}", gpio_ok);
+                    ulog::info!("TPS GPIO6 (3V3_EN_PD) held high: {}", gpio_ok);
                 } else if epr == 0 && self.epr_seen {
                     // The controller left EPR: the source re-advertises its full
                     // SPR PDO set (15 V/20 V reappear), so a later EPR selection
@@ -501,11 +514,11 @@ impl PdManager {
                     // staged exit, and the next episode re-arms it.
                     self.epr_seen = false;
                     self.epr_exit_done = false;
-                    defmt::info!("EPR exited; SPR PDOs restored");
+                    ulog::info!("EPR exited; SPR PDOs restored");
                 }
             }
             if let Some(pdo) = tps.source_5v_pdo(i2c).await {
-                defmt::info!(
+                ulog::info!(
                     "source 5V PDO={} epr_capable={}",
                     pdo,
                     (pdo >> 23) & 1 != 0
@@ -523,7 +536,7 @@ impl PdManager {
         // A UI confirm is a one-shot edge; log what it resolved to so a request
         // that is never issued (no caps, no rail, EPR latched off) is visible.
         if app.pd_control.renegotiate_request {
-            defmt::info!(
+            ulog::info!(
                 "PD confirm: mode={} preset={} caps={} choice={} mV epr_ok={}",
                 match app.pd_control.mode {
                     PdMode::Manual => "manual",
@@ -639,7 +652,7 @@ impl PdManager {
                 }
                 if v_mv != self.last_contract_mv {
                     let rdo = tps.active_rdo(i2c).await.unwrap_or(0);
-                    defmt::info!(
+                    ulog::info!(
                         "PD contract: {} mV @ {} mA rdo_epr={}",
                         v_mv,
                         i_ma,
@@ -663,7 +676,7 @@ impl PdManager {
                         if raw != self.pp_status {
                             self.pp_status = raw;
                             let vin = app.telemetry.vin_mv;
-                            defmt::info!(
+                            ulog::info!(
                                 "PD power path: PP5V={} PP_EXT={} VCONN={} b4=0x{:02x} contract={} mV vin={} mV",
                                 (raw >> 6) & 0x07,
                                 (raw >> 12) & 0x07,
@@ -695,7 +708,7 @@ impl PdManager {
                     // EPR off for this cable.
                     if self.epr_retries < EPR_RETRY_LIMIT {
                         self.epr_retries += 1;
-                        defmt::warn!(
+                        ulog::warn!(
                             "EPR retry {}/{}: {} mV settled at {} mV",
                             self.epr_retries,
                             EPR_RETRY_LIMIT,
@@ -706,7 +719,7 @@ impl PdManager {
                         self.force_release = true;
                         self.negotiate_pending = true;
                     } else {
-                        defmt::warn!(
+                        ulog::warn!(
                             "EPR unavailable: {} mV request settled at {} mV",
                             self.requested_rail_mv,
                             v_mv
@@ -732,7 +745,7 @@ impl PdManager {
                         let _ = tps.request_avs_profile(i2c, rail, cur).await;
                         let _ = tps.request_epr_source_caps(i2c).await;
                         self.next_avs_keepalive = now + Duration::from_millis(AVS_KEEPALIVE_MS);
-                        defmt::info!("PD AVS keep-alive: {} mV @ {} mA", rail, cur);
+                        ulog::info!("PD AVS keep-alive: {} mV @ {} mA", rail, cur);
                     }
                 }
                 // Never undo the park for a request that has not been issued yet:
@@ -802,11 +815,11 @@ impl PdManager {
         if !self.present {
             // The watchdog said the controller is gone between `poll` and here;
             // drop the request rather than issue traffic to an absent chip.
-            defmt::warn!("PD request dropped: TPS26750 absent");
+            ulog::warn!("PD request dropped: TPS26750 absent");
             return;
         }
 
-        defmt::info!(
+        ulog::info!(
             "PD request: rail={} mV, i={} mA, region={} avs={} pps={} epr={} max={}",
             ch.rail_mv,
             ch.current_ma,
@@ -829,7 +842,7 @@ impl PdManager {
                 .map(|(v, _)| v)
                 .unwrap_or(0);
             if (active_mv > board::SPR_MAX_MV || self.epr_seen) && !self.epr_exit_done {
-                defmt::info!(
+                ulog::info!(
                     "PD: staged EPR exit {} mV -> {} mV (direct transitions brown out sources)",
                     active_mv,
                     ch.rail_mv
@@ -849,7 +862,7 @@ impl PdManager {
                 .map(|(v, _)| v)
                 .unwrap_or(0);
             if active_mv > board::SPR_MAX_MV {
-                defmt::info!(
+                ulog::info!(
                     "PD: MAX already on an EPR rail ({} mV); leaving it",
                     active_mv
                 );
@@ -886,7 +899,7 @@ impl PdManager {
             self.epr_prep_target = Some(ch);
             self.epr_prep = true;
             self.epr_prep_at = Instant::now();
-            defmt::info!("PD: releasing SPR before EPR entry (target {} mV)", spr_mv);
+            ulog::info!("PD: releasing SPR before EPR entry (target {} mV)", spr_mv);
             return;
         }
 
@@ -941,7 +954,7 @@ impl PdManager {
                 .await
             {
                 let max_v = ((an[4] as u32) | (((an[5] & 0x03) as u32) << 8)) * 50;
-                defmt::info!(
+                ulog::info!(
                     "PD 0x37 now: b0=0x{:02x} avs_en={} pps_en={} maxV={} mV trig_ok={}",
                     an[0],
                     an[16] & 1 != 0,
@@ -962,7 +975,7 @@ impl PdManager {
             // Leave `requested_rail_mv` on the previous contract: `maybe_reenable`
             // then sees the still-active rail as "close enough" and restores the
             // output, and auto-tracking retries after the minimum interval.
-            defmt::warn!("PD request failed for rail={} mV", ch.rail_mv);
+            ulog::warn!("PD request failed for rail={} mV", ch.rail_mv);
         }
         self.last_renegotiate = Instant::now();
     }
@@ -1002,13 +1015,13 @@ impl PdManager {
             let _ = tps.request_avs_profile(i2c, floor, cur).await;
             let _ = tps.request_epr_source_caps(i2c).await;
             self.epr_exit_step = EprExitStep::SteppingDown;
-            defmt::info!("PD: EPR exit step 1/3: AVS down to {} mV", floor);
+            ulog::info!("PD: EPR exit step 1/3: AVS down to {} mV", floor);
         } else {
             let cur = target.current_ma;
             let _ = tps.request_fixed_profile(i2c, 5_000, cur).await;
             let _ = tps.trigger_renegotiation(i2c).await;
             self.epr_exit_step = EprExitStep::Requesting5v;
-            defmt::warn!("PD: EPR exit: no reachable AVS APDO; 5 V fixed directly");
+            ulog::warn!("PD: EPR exit: no reachable AVS APDO; 5 V fixed directly");
         }
     }
 
@@ -1034,7 +1047,7 @@ impl PdManager {
                     let _ = tps.trigger_renegotiation(i2c).await;
                     self.epr_exit_step = EprExitStep::Requesting5v;
                     self.epr_exit_at = now;
-                    defmt::info!("PD: EPR exit step 2/3: {} mV -> 5 V", active_mv);
+                    ulog::info!("PD: EPR exit step 2/3: {} mV -> 5 V", active_mv);
                 }
             }
             EprExitStep::Requesting5v => {
@@ -1045,7 +1058,7 @@ impl PdManager {
                     self.epr_exit_done = true;
                     self.pending = self.epr_exit_target.take();
                     self.last_renegotiate = now;
-                    defmt::info!("PD: EPR exit step 3/3: 5 V -> target re-queued");
+                    ulog::info!("PD: EPR exit step 3/3: 5 V -> target re-queued");
                 }
             }
         }
@@ -1072,7 +1085,7 @@ impl PdManager {
         if landed || active_mv == 0 || timed_out {
             self.epr_prep = false;
             self.pending = self.epr_prep_target.take();
-            defmt::info!("PD: PPS released ({} mV); EPR request re-queued", active_mv);
+            ulog::info!("PD: PPS released ({} mV); EPR request re-queued", active_mv);
         }
     }
 
@@ -1149,7 +1162,7 @@ impl PdManager {
                         && ch.rail_mv <= c.voltage_mv
                 });
                 if let Some(apdo) = avs_apdo {
-                    defmt::info!("PD: keeping EPR alive for {} mV (AVS inside EPR)", ch.rail_mv);
+                    ulog::info!("PD: keeping EPR alive for {} mV (AVS inside EPR)", ch.rail_mv);
                     ch.avs = Some(auto_track::ApdoWindow {
                         min_mv: ch.rail_mv,
                         max_mv: apdo.voltage_mv.max(ch.rail_mv),
@@ -1178,7 +1191,7 @@ impl PdManager {
         let pp_ext = (raw >> 12) & 0x07;
         let pp5v = (raw >> 6) & 0x07;
         let pp_cable = raw & 0x03;
-        defmt::info!(
+        ulog::info!(
             "PD power path: PP5V={} PP_EXT={} VCONN={} src={} b4=0x{:02x}",
             pp5v,
             pp_ext,

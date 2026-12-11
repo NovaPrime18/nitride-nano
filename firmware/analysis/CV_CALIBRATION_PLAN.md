@@ -1,10 +1,12 @@
 # CV set-accuracy: static calibration + metrology servo — implementation plan
 
-Status: **phases 1+2 implemented** (firmware + fit.py; constants ship at their
-analytic defaults until the first bench fit — `CV_CAL_VALID = false`). The
-bench procedure is BENCH.md §8. Predecessor of the rev4 hardware
-reference fix; both are designed to coexist (the servo absorbs what the
-hardware doesn't).
+Status: **phases 1+2 implemented**, now with a CAL/PERF run engine and a
+128 KiB NVS run log. The fixed 32-point `OUTPUT V SWEEP` and the RTT-only
+`fit.py` path are superseded by `CFG → CAL/PERF STAIRCASE|RAMP` and
+`analysis/cv_cal/fit_dmm.py` (dump → DMM join → A/B); see BENCH.md §8.
+Constants still ship at their analytic defaults until the first bench fit —
+`CV_CAL_VALID = false`. Predecessor of the rev4 hardware reference fix; both
+are designed to coexist (the servo absorbs what the hardware doesn't).
 
 ## 0. Goal & non-goals
 
@@ -118,51 +120,88 @@ least squares is a few lines):
 
 ```rust
 pub const CV_SERVO_ENABLE: bool = true;
-/// One trim step per period; ≥2 INA228 conversion cycles (2 × ~50 ms).
-pub const CV_SERVO_PERIOD_MS: u64 = 500;
-/// Stop stepping when |v_set − vout| is below this (½ LSB + margin: converges,
-/// cannot limit-cycle, since one step moves 28.8 mV).
+/// ≥2 INA228 conversion periods + one poll: the first judged sample is fully
+/// post-DAC-change (the old 500 ms period hid this; a fast loop cannot).
+pub const CV_SERVO_MIN_SETTLE_MS: u64 = 120;
+/// Two fresh output samples within this = the output has stopped moving.
+pub const CV_SERVO_STABLE_MV: u32 = 8;
+pub const CV_SERVO_STABLE_SAMPLES: u8 = 2;
+/// Stop when |v_set − vout| is below this (½ LSB + margin).
 pub const CV_SERVO_DEADBAND_MV: u32 = 15;
-/// Total servo authority. 64 LSB ≈ 1.84 V: enough for drift + INL, far below
-/// the 105 % OV guard, so a lying INA228 cannot walk the output far.
-pub const CV_SERVO_MAX_TRIM_LSB: i16 = 64;
+/// At most N model-based corrections per acquisition (setpoint change, enable,
+/// large load step), then hand over to tracking.
+pub const CV_SERVO_MAX_ACQUIRE_STEPS: u8 = 3;
+/// Largest single correction. Bounds the output transient and one bad sample;
+/// a larger map error is closed over two steps.
+pub const CV_SERVO_MAX_STEP_LSB: i32 = 24;
+/// Post-acquisition drift trim only.
+pub const CV_SERVO_TRACK_PERIOD_MS: u64 = 1_000;
+pub const CV_SERVO_TRACK_MAX_STEP_LSB: i32 = 2;
+/// "Output did not follow" threshold: a no-load down-step cannot sink.
+pub const CV_SERVO_STUCK_PCT: u32 = 20;
+/// Total authority. 32 LSB ≈ 0.92 V: the uncalibrated map at 56 V needs ~13,
+/// plus load drop and drift; still far below the 105 % OV guard.
+pub const CV_SERVO_MAX_TRIM_LSB: i16 = 32;
 ```
 
 ### 4.2 Mechanism (`control/supply.rs`)
 
-- `struct CvTrim { lsb: i16, last_step: Instant }` inside `SupplyController`.
-- Every supply tick, when **all** of these hold:
-  - `stage == Running`, `mode == Cv`, `fault == None`,
-  - `!cc_active`, `!sagging` (VOUT below setpoint is *correct* in CC — the
-    anti-windup; also keeps the servo out of the chip's CV↔CC handover),
-  - `!sweep_running` (a sweep moves the setpoint continuously; the servo
-    would chase it — freeze it, the sweep measures the static map),
-  - `out_ina.ok`, `rev3_power_path`,
-  - the CV slew has settled (`self.cv.code == target`: never trim mid-ramp),
-  - `elapsed ≥ CV_SERVO_PERIOD_MS` since the last step;
-  then: `err_mv = v_set − out_ina.bus_mv` (k-corrected by Phase 1);
-  if `|err_mv| > DEADBAND` step `trim` by 1 LSB toward the error
-  (**output low → code − 1**: the map is inverted), clamp to ±`MAX_TRIM_LSB`,
-  record `last_step`.
+The **1-LSB-per-500 ms walk is gone**. It was correct but slow: 28.8 mV per
+500 ms = 57.6 mV/s, so the bench's +0.65 % map error took ~2.5 s at 20 V and
+~5.5 s at 48 V. The replacement is a small state machine, `CvServo`:
+
+- **`Idle` → `Acquire`** when the safety gate holds: `stage == Running`,
+  `mode == Cv`, `out_ina.ok`, `!cc_active`, not sagging, no sweep, and the DAC
+  slew has settled. A setpoint change resets the trim to the map and starts a
+  new acquisition.
+- **Fresh-sample gating.** `OutInaTelemetry::sample_seq` increments on every
+  successful U12 read. The servo consumes each sample at most once, and does
+  not judge one until `CV_SERVO_MIN_SETTLE_MS` after the last DAC change, so a
+  conversion started before the change cannot be mistaken for the response.
+- **Settle detect.** The output is "quiet" after two consecutive fresh samples
+  within `CV_SERVO_STABLE_MV`. Only then is the error measured; a moving output
+  (a large step, a load transient, a no-load down-step) is never chased.
+- **One Newton step.** `Δtrim = round(err_mV · 1000 / B_uv_per_lsb)`, clamped
+  to ±`MAX_STEP_LSB`. Sign: output low → trim up → code down (inverted map).
+  Rounding leaves at most ½ LSB, which is inside the 15 mV deadband, so one
+  step normally settles — even with the uncalibrated map (13 codes at 56 V in
+  one move). A second step only absorbs gain error / DAC INL; `MAX_ACQUIRE_STEPS`
+  bounds the third.
+- **`Track`** after acquisition: at most ±2 codes per 1 s, so thermal drift is
+  removed without chasing a load. An error above 3× the deadband hands back to
+  `Acquire` for one model-based step.
+- **Stuck / anti-windup.** If the output moves less than
+  `CV_SERVO_STUCK_PCT` of what the model expected, the servo stops and holds
+  the map. This is what prevents the old loop's worst case: on a no-load
+  downward step the converter cannot sink, the node only bleeds at ~1 V/s, and
+  the old walker would integrate the trim to its clamp. Now it commands the
+  right target once and waits for physics.
 - **Trim folds into the slew target**, not on top of it:
-  `target = mv_to_code(v_set) − trim`, so the existing 4 LSB/ms slew limiter
-  still owns every code change and the servo can never jump the DAC.
-- **Reset `trim = 0` on** setpoint change, mode change, disable, or fault —
-  the fitted map is the correct starting point at every voltage (a B-scale
-  error at 20 V is 3.5 LSB but only 0.9 LSB at 5 V; carrying the old trim
-  would over-correct).
-- Failure mode: any condition breaking (U12 gone, CC entered, sweep started)
-  **freezes** the trim — the output stays at the last code, i.e. on the fitted
-  map (±0.1 % class), and the LED already codes a missing U12. The servo can
-  only ever move 1 LSB per 500 ms, bounded to ±64 LSB — it is structurally
-  incapable of "half-enabling" or stepping the output quickly.
+  `target = mv_to_code(v_set) − trim`, so the existing 4 LSB/ms limiter still
+  owns every code change. A 24-code step takes 6 ms, well inside the 120 ms
+  sample wait.
+- **Gate break** (U12 gone, CC entered, sweep started, output disabled) parks
+  the loop on the map with `trim = 0`. The output stays on the fitted/analytic
+  map (±0.1–1 % class) and the LED already codes a missing U12.
+
+Expected settle: ~0.3–0.4 s for a small step and ~0.7–0.8 s for a 20↔48 V step
+(the first few hundred ms are the map's own 4-code/ms slew, and a large *up*
+step also waits for the 150 ms ADC telemetry filter to cross the 85 % sag
+threshold). No-load downward steps still take as long as the bleed (~1 V/s);
+that is physics, not firmware.
+
 
 ### 4.3 Logging
 
-- Edge line on each step (throttled to the first of a burst plus every 8th):
-  `cv servo: err=+31 mV -> trim=-3 lsb (vset=20000 vout_ina=19969)`.
-- Add `trim=N` to the periodic `supply[ctl]` line.
-- One `cv servo: settled, err=+8 mV` line when it parks inside the deadband.
+- `cv servo: acquire (vset=… vout_ina=… trim=…)` when a new acquisition starts.
+- One line per model-based step:
+  `cv servo: acquire err=+312 mV -> trim=-11 lsb (-11 code, expected -316 mV; …)`.
+- `cv servo: settled after N ms of acquisition, err=+8 mV, trim=… lsb (… N step(s))`
+  when it parks inside the deadband.
+- `cv servo: track err=… -> trim=…` only for slow drift (≤2 codes/s).
+- `supply[ctl]` now carries `trim=N servo=idle|acq|track`.
+- `cv servo: output did not follow the trim … holding the map` for the no-load
+  downward-step case (and any real actuator saturation).
 
 ### 4.4 Bench items (append to BENCH §6/7)
 

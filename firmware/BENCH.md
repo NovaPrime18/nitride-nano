@@ -56,6 +56,10 @@ input is self-explanatory.
 - [ ] probe-rs detects STM32G474CEUx on SWD
 - [ ] `cargo build --release` succeeds
 - [ ] `defmt-rtt` logs visible (`DEFMT_LOG=info cargo run --release`)
+- [ ] USB log console: with the board plugged into a host, `lsusb` shows `1209:0001`
+      and `picocom -b 115200 /dev/ttyACM0` prints the same `boot:` lines as RTT
+      (plain text, `[   1234 ms] INFO  …`). Both streams work at once. On a rev2
+      board this port must **not** appear
 
 ## 2. Clocks & DAC (no power stage)
 
@@ -172,33 +176,114 @@ input is self-explanatory.
 > latch (a failed/open NTC reads as invalid and latches by design). Never leave
 > it false with the thermal hardware fitted.
 
-## 8. CV accuracy: map calibration + metrology servo
+## 8. Calibration runs: CAL/PERF, the NVS log, and the DMM fit
 
-Implements phases 1+2 of [`analysis/CV_CALIBRATION_PLAN.md`](analysis/CV_CALIBRATION_PLAN.md).
-Do this after §6/§7 pass — the sweep below needs a working output stage.
+Implements phases 1+2 of [`analysis/CV_CALIBRATION_PLAN.md`](analysis/CV_CALIBRATION_PLAN.md),
+plus the run log and the DMM-join workflow. Do this after §6/§7 pass — the runs
+need a working output stage.
 
-### Phase 1a — U12 ↔ DMM cross-check (once per board, needs a trusted DMM)
+### 8.0 Bench setup
 
-- [ ] Boot log shows the cal banner: `boot: cv cal valid=false ... u12 vbus scale 10000/10000; servo enabled=true ...`
-- [ ] No load, enable, and set ~5 V / ~20 V / ~48 V; at each, write down the DMM reading and the `supply[meas]` log's `ina_out_vout` (the U12 value)
-- [ ] `k = DMM / U12` — expect |k − 1| ≤ 0.0005 (the INA228's VBUS gain error is ±0.05 % max). Enter it as `INA228_OUT_VBUS_SCALE_NUM/DEN` (e.g. k = 1.0003 → `10003/10000`), rebuild, and confirm the log now reads back the DMM
+- [ ] Input rail: **20 V** PD preset (clean buck at 5 V, clean boost at 56 V).
+      The rail is frozen for the whole run (`pd::manager`), so set it before
+      arming. Do **not** use 48 V for the 5 V end: 5 V from 48 V is ~10 % duty at
+      1 MHz, the LT8390A's minimum on-time corner.
+- [ ] Attach the electronic load in **CC**, below the supply's I-set limit
+      (e.g. 1 A). The load is what lets the output follow the down-ramp; without
+      a load the node only bleeds through the FB divider at ~1 V/s.
+- [ ] Attach the 5.5-digit DMM at the load terminals and start its CSV logging
+      **before** arming. The 0 → 5 V preamble step is the time marker; the
+      staircase join does not even need a shared clock (it matches plateaus in
+      order).
+- [ ] `OUTPUT_SWITCH_REQUIRE_LOAD = false` for a no-load/e-load session.
+- [ ] Boot log should read `boot: nvs: ...` and `boot: cv cal source=...`.
+      The NVS is the top 128 KiB of flash; a normal `dfu-util -D` leaves it
+      alone, a full-chip erase wipes it.
 
-### Phase 1b — the map fit
+### 8.1 Phase 1a — U12 ↔ DMM cross-check (once per board)
 
-- [ ] Run `CFG → OUTPUT V SWEEP` (no load, `OUTPUT_SWITCH_REQUIRE_LOAD = false`, RTT captured). Each point now ends with `cv_code=NNN u12=NNNN` (the servo is frozen during sweeps, so these are raw static-map points)
-- [ ] `python3 analysis/cv_cal/fit.py <rtt-log>` → paste the printed `CV_CAL_A_MV` / `CV_CAL_B_UV_PER_LSB` into `board.rs`, set `CV_CAL_VALID = true`, rebuild + flash
-- [ ] Boot log now reads `[map: calibrated (A/B fit)]`; the residual stats from the fit (max |r|) are the expected pre-servo error bound
-- [ ] Set 20.000 V: DMM within the fit's max-|r| of 20.000 V; step 5/12/30/48 V and record residuals (point-to-point spread = DAC INL)
+- [ ] No load, enable, set ~5 V / ~20 V / ~48 V; at each, record the DMM reading
+      and the `supply[meas]` log's `ina_out_vout` (the U12 value).
+- [ ] `k = DMM / U12` — expect |k − 1| ≤ 0.0005. `fit_dmm.py` computes this from
+      the run data as a cross-check; the one-time manual value is still the
+      reference.
 
-### Phase 2 — the servo
+### 8.2 Phase 1b — CAL staircase, NVS dump, DMM fit
 
-- [ ] Set 20.000 V and watch RTT: `cv servo: err=... -> trim=...` lines step at ≤ one per 500 ms, then `cv servo: settled, err=... mV`; `supply[ctl]` carries `trim=N`
-- [ ] DMM agrees with U12 to within the deadband (±15 mV) — the servo regulates the *load-terminal* voltage, so fuse/bead drop at current is absorbed too
-- [ ] **CC freeze:** with a resistive load pushed into the hardware CC limit, the trim must not move while `cc_active` (VOUT below setpoint is correct there); it resumes in CV
-- [ ] **Setpoint change:** turn VSET while running — `trim reset to the map` line, then re-settle; scope shows only the normal CV slew ramp
-- [ ] **Temperature:** heat gun over the R19/R20/R36 area at 20.000 V — the DMM must stay put while the trim creeps (without the servo this drifts mV/°C)
-- [ ] **U12 loss:** unplug/disable U12 mid-run — trim freezes on the last code, LED code 7, the static map keeps holding
-- [ ] **Sweep:** start a sweep with the servo running — no trim motion for the whole run (frozen), so the sweep measures the static map
+- [ ] `CFG → CAL STAIRCASE` → encoder. The bottom line becomes
+      `>CAL UP 5/104 4%`, then walks 5 → 56 V and back in 1 V steps
+      (2 s/point, ~3.5 min). The servo is **frozen** for CAL, so the log is the
+      raw map (`cv_code` + U12).
+- [ ] At the end the display shows `SAVING` for ~0.5 s, then the run is in
+      NVS. The console prints the CAL fit (A, B, residual) and the save result.
+- [ ] `CFG → NVS DUMP` → encoder; capture the serial output to a file with
+      your terminal's logging feature (e.g. `screen -L`, or picocom's log
+      command). The first line is
+      `# nitride-nano run=... mode=CAL profile=STAIR ...`; the next is the
+      column header.
+- [ ] Join and fit against the DMM:
+
+      ```bash
+      python3 analysis/cv_cal/fit_dmm.py --board dump.csv --dmm dmm.csv \
+          --json run3.json --joined run3_points.csv
+      ```
+
+      The staircase path matches the DMM's 1 V plateaus **in order**; no clock
+      sync is needed. `--offset-ms`/`--align time` force the time-domain join.
+- [ ] Paste the printed `CV_CAL_A_MV`, `CV_CAL_B_UV_PER_LSB` and
+      `INA228_OUT_VBUS_SCALE_NUM/DEN` into `board.rs`, set
+      `CV_CAL_VALID = true`, rebuild + flash.
+- [ ] The compiled map wins over any stored NVS fit (the boot banner says
+      `source=compiled`), so the DMM fit cannot be shadowed by an older
+      on-board fit. Run `CFG → CAL CLEAR` if you want the analytic/NVS map
+      back.
+
+### 8.3 Phase 2 — closed-loop PERF and the last millivolts
+
+- [ ] `CFG → PERF STAIRCASE` → encoder. The servo is enabled for this run; the
+      log shows the error, trim and settling at each point. Expect one
+      model-based correction per point, then a `settled` line — not a 1-LSB
+      walk. The display ends `SAVING` then `DONE`.
+- [ ] Set 20.000 V / 30.000 V and watch RTT: `cv servo: acquire`, one or two
+      `cv servo: acquire err=...`, then `settled ... err=... mV`. The DMM should
+      agree with U12 to within the ±15 mV deadband.
+- [ ] **The 30.000 V expectation:** one CV DAC LSB is ~28.8 mV and the deadband
+      is 15 mV, so the output lands within ±1 LSB/2 of the setpoint and stops;
+      it will **not** creep to 30.000 V. Sub-LSB accuracy needs dithering or a
+      finer DAC, neither of which is implemented. The PERF log's `trim_lsb`
+      and error are the honest record; the OLED shows the measured value, not
+      the setpoint.
+- [ ] CC freeze: with the load pushed into CC, the trim must not move
+      (`cc_active` in the log); it resumes in CV.
+- [ ] U12 loss mid-run: the run logs the zero/invalid samples (flags bit 0
+      clear) and the CAL fit rejects those points; the display shows
+      `NO U12` if it is missing at the start.
+
+### 8.4 Dynamics — CAL/PERF RAMP
+
+- [ ] `CFG → CAL RAMP`: park 1.5 s, step to 5 V, hold the 3 s preamble, then
+      ramp 5 → 56 → 5 V at 1 V/s, logging at the full U12 rate (~16.7 Hz).
+      `CFG → PERF RAMP` keeps the servo off (a moving setpoint would reset the
+      acquire loop every tick) and logs the open-loop error curve.
+- [ ] Join the ramp to the DMM with the time path:
+      `fit_dmm.py` correlates the board setpoint with the DMM trace and reports
+      the offset and RMS. A ramp is not settled, so **do not use it for the
+      map fit**; use the staircase.
+- [ ] With no load the down-ramp cannot follow (the converter cannot sink).
+      Either keep the e-load attached or lower `RUN_RAMP_MV_PER_S`.
+
+### 8.5 NVS details and housekeeping
+
+- [ ] 128 KiB at `0x0806_0000`: two 60 KiB run banks (the previous run survives
+      a new save) + two 4 KiB cal pages (ping-pong). A bank holds 1900 records;
+      a 1 V/s ramp is ~1750, the staircase ~1660.
+- [ ] `CFG → CAL CLEAR` erases the cal pages and reverts to the compiled map
+      (or the analytic network). It does not erase the run log.
+- [ ] The run log is circular by bank: the third run overwrites the first. Dump
+      each run to the PC before starting the next if it matters.
+- [ ] `fit_dmm.py --json` is the comparison record for future sessions: it
+      stores the header, alignment, DMM fit, U12 fit, scale, residuals and the
+      per-point table.
 
 ## 9. Closed-loop & limits
 

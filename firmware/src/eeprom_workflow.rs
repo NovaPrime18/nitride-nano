@@ -1,5 +1,7 @@
 //! High-level EEPROM upload workflow used by the OLED UI.
 
+use crate::ulog;
+
 use embassy_stm32::i2c::{I2c, Master};
 use embassy_stm32::mode::Async;
 
@@ -26,7 +28,7 @@ pub struct EepromWorkflow {
 impl EepromWorkflow {
     pub fn new() -> Self {
         let loader = EepromLoader::full_flash();
-        defmt::info!(
+        ulog::info!(
             "EEPROM workflow ready: TPS26750 full-flash image={} bytes",
             loader.total_size()
         );
@@ -49,7 +51,7 @@ impl EepromWorkflow {
                 WorkflowState::Confirming | WorkflowState::Done | WorkflowState::Error,
                 InputEvent::EncBtn,
             ) => {
-                defmt::info!("EEPROM workflow start requested");
+                ulog::info!("EEPROM workflow start requested");
                 self.loader.start();
                 self.state = WorkflowState::Flashing;
             }
@@ -65,11 +67,11 @@ impl EepromWorkflow {
 
         match self.loader.update_step(i2c).await {
             LoaderState::Complete => {
-                defmt::info!("EEPROM workflow complete");
+                ulog::info!("EEPROM workflow complete");
                 self.state = WorkflowState::Done;
             }
             LoaderState::Error => {
-                defmt::error!("EEPROM workflow error");
+                ulog::error!("EEPROM workflow error");
                 self.state = WorkflowState::Error;
             }
             _ => {}

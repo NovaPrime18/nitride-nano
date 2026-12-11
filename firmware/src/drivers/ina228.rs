@@ -17,6 +17,8 @@
 //! Register access is ordinary SMBus (`write_read`), unlike the TPS26750's
 //! TI "Unique Address" protocol.
 
+use crate::ulog;
+
 use embassy_stm32::i2c::{I2c, Master};
 use embassy_stm32::mode::Async;
 
@@ -112,7 +114,7 @@ impl Ina228 {
             .unwrap_or(0);
         let ok = mfg == INA228_MFG_ID_TI && (dev >> 4) == INA228_DEVICE_ID;
         if ok {
-            defmt::info!(
+            ulog::info!(
                 "INA228 OK: addr=0x{:02x}, shunt={} mOhm, shunt_cal={}, mfg=0x{:04x}, dev=0x{:04x}",
                 self.addr,
                 self.shunt_mohm,
@@ -121,7 +123,7 @@ impl Ina228 {
                 dev
             );
         } else {
-            defmt::error!(
+            ulog::error!(
                 "INA228 identity mismatch: addr=0x{:02x}, mfg=0x{:04x}, dev=0x{:04x}",
                 self.addr,
                 mfg,

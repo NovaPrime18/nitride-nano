@@ -40,8 +40,9 @@
 
 use crate::board;
 use crate::state::{
-    AppState, AutoPolicy, CfgItem, Fault, MenuScreen, PdMode, StepMode, SupplyMode, SweepPhase,
-    CFG_ITEMS, CFG_VISIBLE_ROWS, PD_PRESET_VOLTAGES_MV,
+    AppState, AutoPolicy, CfgItem, DumpState, Fault, MenuScreen, PdMode, RunMode, RunProfile,
+    StepMode, SupplyMode, SweepAction, SweepOutcome, SweepPhase, CFG_ITEMS, CFG_VISIBLE_ROWS,
+    PD_PRESET_VOLTAGES_MV,
 };
 use crate::ui::input::InputEvent;
 
@@ -300,18 +301,48 @@ fn adjust_current_dynamic(app: &mut AppState, ev: InputEvent, step: u32) {
 /// an armed or running sweep.
 fn handle_sweep_input(app: &mut AppState, ev: InputEvent) {
     match (app.sweep.phase, ev) {
-        (SweepPhase::Armed, InputEvent::EncBtn) => {
-            app.sweep.start_request = true;
-        }
+        (SweepPhase::Armed, InputEvent::EncBtn) => match app.sweep.action {
+            SweepAction::Run => app.sweep.start_request = true,
+            SweepAction::Dump => {
+                crate::usb::request_dump();
+                app.sweep.phase = SweepPhase::Running;
+                app.sweep.dump_state = DumpState::Waiting;
+                app.sweep.outcome = SweepOutcome::None;
+            }
+            SweepAction::CalClear => {
+                // Erasing the cal pages changes the map under the output; park
+                // first so the change cannot step the load.
+                app.supply.enabled = false;
+                app.sweep.cal_clear_request = true;
+                app.sweep.phase = SweepPhase::Running;
+                app.sweep.outcome = SweepOutcome::None;
+            }
+        },
         (_, InputEvent::EncTurn(_)) => {}
-        (SweepPhase::Running, _) | (SweepPhase::Armed, _) => {
+        // Abort a run: clear the phase and park. The controller notices on its
+        // next tick, saves the partial log, and switches to `Saving`/`Done`.
+        // A dump or a cal-clear is short and finishes on its own; ignore input.
+        (SweepPhase::Running, _) => {
+            if app.sweep.action == SweepAction::Run {
+                app.sweep.phase = SweepPhase::Off;
+                app.sweep.start_request = false;
+                app.supply.enabled = false;
+            }
+        }
+        (SweepPhase::Armed, _) => {
             app.sweep.phase = SweepPhase::Off;
             app.sweep.start_request = false;
+            app.sweep.cal_clear_request = false;
             app.supply.enabled = false;
         }
         (SweepPhase::Done, _) => {
             app.sweep.phase = SweepPhase::Off;
+            app.sweep.action = SweepAction::Run;
+            app.sweep.dump_state = DumpState::Idle;
         }
+        // The main loop is inside the blocking NVS write here; input will be
+        // handled after `Done` is published.
+        (SweepPhase::Saving, _) => {}
         // The caller only routes here when the phase is not `Off`.
         (SweepPhase::Off, _) => {}
     }
@@ -353,11 +384,37 @@ fn cfg_activate(app: &mut AppState) {
         CfgItem::EepromWrite => {
             app.ui.screen = MenuScreen::EepromFlash;
         }
-        CfgItem::OutputSweep => {
-            // Hand back to Main and wait for the encoder-button confirmation.
+        CfgItem::CalStaircase | CfgItem::CalRamp | CfgItem::PerfStaircase | CfgItem::PerfRamp => {
+            let (mode, profile) = match item {
+                CfgItem::CalStaircase => (RunMode::Cal, RunProfile::Staircase),
+                CfgItem::CalRamp => (RunMode::Cal, RunProfile::Ramp),
+                CfgItem::PerfStaircase => (RunMode::Perf, RunProfile::Staircase),
+                _ => (RunMode::Perf, RunProfile::Ramp),
+            };
+            app.sweep.action = SweepAction::Run;
+            app.sweep.mode = mode;
+            app.sweep.profile = profile;
             app.sweep.phase = SweepPhase::Armed;
-            app.sweep.index = 0;
+            app.sweep.point = 0;
+            app.sweep.points = 0;
+            app.sweep.progress = 0;
+            app.sweep.samples = 0;
             app.sweep.start_request = false;
+            app.sweep.outcome = SweepOutcome::None;
+            app.sweep.run_seq = 0;
+            app.ui.screen = MenuScreen::Main;
+        }
+        CfgItem::NvsDump => {
+            app.sweep.action = SweepAction::Dump;
+            app.sweep.phase = SweepPhase::Armed;
+            app.sweep.dump_state = DumpState::Idle;
+            app.sweep.outcome = SweepOutcome::None;
+            app.ui.screen = MenuScreen::Main;
+        }
+        CfgItem::CalClear => {
+            app.sweep.action = SweepAction::CalClear;
+            app.sweep.phase = SweepPhase::Armed;
+            app.sweep.outcome = SweepOutcome::None;
             app.ui.screen = MenuScreen::Main;
         }
     }

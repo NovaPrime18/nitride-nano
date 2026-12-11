@@ -49,6 +49,8 @@
 //!
 //! NOTE: uses `draw_line(x0, y0, x1, y1)` for horizontal and vertical rules.
 
+use core::fmt::Write as _;
+
 use embassy_stm32::i2c::{I2c, Master};
 use embassy_stm32::mode::Async;
 use embassy_time::{Duration, Timer};
@@ -57,7 +59,6 @@ use crate::board::{
     IOUT_MAX_MA,
     POWER_MAX_MW,
     SSD1306_ADDR,
-    SWEEP_POINTS,
     VBUS_SENSE_NUM, // Vin full-scale (mV at ADC ceiling)
     VOUT_MAX_MV,
     VOUT_MIN_MV,
@@ -66,8 +67,9 @@ use crate::control::sequencer::Stage;
 use crate::drivers::ssd1306::Ssd1306;
 use crate::pd::auto_track::nearest_preset_index;
 use crate::state::{
-    AppState, MenuScreen, PdAutoError, PdMode, RailRegion, StepMode, SupplyMode,
-    SweepPhase, CFG_ITEMS, CFG_VISIBLE_ROWS, PD_PRESET_VOLTAGES_MV,
+    AppState, MenuScreen, PdAutoError, PdMode, RailRegion, RunMode, RunProfile,
+    StepMode, SupplyMode, SweepAction, SweepPhase, CFG_ITEMS, CFG_VISIBLE_ROWS,
+    PD_PRESET_VOLTAGES_MV,
 };
 
 // ── Layout constants ──────────────────────────────────────────────────────────
@@ -629,40 +631,73 @@ impl Ssd1306Ui {
         );
     }
 
-    /// Bottom line while the CFG "Output V sweep" is armed, running, or done.
+    /// Bottom line while a calibration/utility action is armed, running,
+    /// saving, or done.
     ///
     /// Clears the entire row first so the previous `MAIN`/`AUTO` tag and the
     /// efficiency readout cannot ghost through underneath it.
     fn draw_sweep_status(&mut self, app: &AppState) {
         self.display.fill_rect(0, ROW_STATUS, DISPLAY_W, 8);
-        self.display.draw_str(0, ROW_STATUS, ">SWEEP");
+        let tag = match app.sweep.action {
+            SweepAction::Run => match app.sweep.mode {
+                RunMode::Cal => ">CAL",
+                RunMode::Perf => ">PERF",
+            },
+            SweepAction::Dump => ">DUMP",
+            SweepAction::CalClear => ">CLR",
+        };
+        self.display.draw_str(0, ROW_STATUS, tag);
 
         match app.sweep.phase {
             SweepPhase::Armed => {
-                draw_str_right(&mut self.display, ROW_STATUS, "ENC TO START");
+                let prompt = match app.sweep.action {
+                    SweepAction::Run => "ENC TO START",
+                    SweepAction::Dump => "ENC TO DUMP",
+                    SweepAction::CalClear => "ENC TO CLEAR",
+                };
+                draw_str_right(&mut self.display, ROW_STATUS, prompt);
             }
-            SweepPhase::Running => {
-                let mut idx_buf = [0u8; 4];
-                let idx = fmt_u8(&mut idx_buf, app.sweep.index + 1);
-                let mut pct_buf = [0u8; 4];
-                let pct = fmt_percent(
-                    &mut pct_buf,
-                    (((app.sweep.index as u16) + 1) * 100 / SWEEP_POINTS as u16) as u8,
-                );
-
-                // Right-justify "n N%" as one unit so the numbers do not jitter.
-                let x0 = DISPLAY_W
-                    .saturating_sub((idx.len() + 1 + pct.len() + 1) as u8 * FONT_W);
-                self.display.draw_str(x0, ROW_STATUS, idx);
-                let x = x0 + idx.len() as u8 * FONT_W;
-                self.display.draw_str(x, ROW_STATUS, " ");
-                let x = x + FONT_W;
-                self.display.draw_str(x, ROW_STATUS, pct);
-                self.display
-                    .draw_str(x + pct.len() as u8 * FONT_W, ROW_STATUS, "%");
+            SweepPhase::Running => match app.sweep.action {
+                SweepAction::Run => {
+                    let mut s: heapless::String<24> = heapless::String::new();
+                    if app.sweep.profile == RunProfile::Ramp {
+                        let _ = write!(
+                            s,
+                            "{} {}.{}V {}%",
+                            if app.sweep.direction_up { "UP" } else { "DN" },
+                            app.sweep.v_now_mv / 1_000,
+                            (app.sweep.v_now_mv % 1_000) / 100,
+                            app.sweep.progress.min(100)
+                        );
+                    } else {
+                        let _ = write!(
+                            s,
+                            "{} {}/{} {}%",
+                            if app.sweep.direction_up { "UP" } else { "DN" },
+                            app.sweep.point + 1,
+                            app.sweep.points,
+                            app.sweep.progress.min(100)
+                        );
+                    }
+                    draw_str_right(&mut self.display, ROW_STATUS, &s);
+                }
+                SweepAction::Dump => {
+                    draw_str_right(&mut self.display, ROW_STATUS, app.sweep.dump_state.label());
+                }
+                SweepAction::CalClear => {
+                    draw_str_right(&mut self.display, ROW_STATUS, "CLEARING");
+                }
+            },
+            SweepPhase::Saving => {
+                draw_str_right(&mut self.display, ROW_STATUS, "SAVING");
             }
             SweepPhase::Done => {
-                draw_str_right(&mut self.display, ROW_STATUS, "DONE");
+                let text = if app.sweep.outcome.label().is_empty() {
+                    "DONE"
+                } else {
+                    app.sweep.outcome.label()
+                };
+                draw_str_right(&mut self.display, ROW_STATUS, text);
             }
             SweepPhase::Off => {}
         }
@@ -1371,25 +1406,6 @@ fn fmt_int_volts(buf: &mut [u8; 6], mv: u32) -> &str {
     buf[i] = b'V';
     i += 1;
     core::str::from_utf8(&buf[..i]).unwrap_or("?V")
-}
-
-/// Format an unsigned byte with no padding (0–255).
-fn fmt_u8(buf: &mut [u8; 4], value: u8) -> &str {
-    let i = if value >= 100 {
-        buf[0] = b'0' + value / 100;
-        buf[1] = b'0' + (value / 10) % 10;
-        buf[2] = b'0' + value % 10;
-        3
-    } else if value >= 10 {
-        buf[0] = b'0' + value / 10;
-        buf[1] = b'0' + value % 10;
-        2
-    } else {
-        buf[0] = b'0' + value;
-        1
-    };
-
-    core::str::from_utf8(&buf[..i]).unwrap_or("?")
 }
 
 /// Format a clamped 0–100 percentage without a '%' suffix.

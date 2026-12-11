@@ -47,6 +47,8 @@
 //! entirely with [`board::LED_SUBSYSTEM_CODES`], because the INA228 and TPS26750
 //! are probed asynchronously and may legitimately not have answered yet.
 
+use crate::ulog;
+
 use embassy_stm32::peripherals::TIM2;
 use embassy_stm32::timer::simple_pwm::SimplePwmChannel;
 use embassy_time::{Duration, Instant, Timer};
@@ -387,9 +389,9 @@ pub async fn led_task(app_state: &'static AppStateMutex, mut pwm: SimplePwmChann
         if Some(status) != last {
             let code = status.code();
             if code == 0 {
-                defmt::info!("LED: {} (duty {}%)", status.label(), status.pattern().duty_pct);
+                ulog::info!("LED: {} (duty {}%)", status.label(), status.pattern().duty_pct);
             } else {
-                defmt::warn!("LED: {} (code {})", status.label(), code);
+                ulog::warn!("LED: {} (code {})", status.label(), code);
             }
             last = Some(status);
         }

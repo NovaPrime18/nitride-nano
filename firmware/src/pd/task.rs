@@ -37,6 +37,8 @@
 //! the original `+3V3_LDO`), so **both monitors answer on an XT90 session too**;
 //! only the TPS26750 itself needs USB-C VBUS.
 
+use crate::ulog;
+
 use embassy_stm32::exti::ExtiInput;
 use embassy_time::{Duration, Instant, Timer};
 
@@ -91,7 +93,7 @@ pub async fn pd_task(
     mut ina_out: InaSense,
     mut irq: ExtiInput<'static>,
 ) {
-    defmt::info!("PD: gatherer task up (snapshot/publish, no lock across I2C)");
+    ulog::info!("PD: gatherer task up (snapshot/publish, no lock across I2C)");
 
     // Set while a request is being held back because the control loop has not
     // parked the stage yet (see the park handshake), so that condition is logged
@@ -143,7 +145,7 @@ pub async fn pd_task(
             parked_ok = wait_for_park(app_state).await;
             if !parked_ok && !park_retry_logged {
                 park_retry_logged = true;
-                defmt::warn!(
+                ulog::warn!(
                     "PD: control loop has not parked the output yet - holding the rail change back rather than switching the input under load (it retries every cycle)"
                 );
             } else if parked_ok {
@@ -196,6 +198,7 @@ pub async fn pd_task(
                     current_ma: r.current_ma,
                     power_mw: r.power_mw,
                     die_temp_c: r.die_temp_c,
+                    sample_seq: ina_out.seq(),
                     ok: true,
                     held: true,
                 };

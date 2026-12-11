@@ -43,6 +43,9 @@ pub struct InaSense {
     /// VBUS scale correction applied to this monitor's `bus_mv` (and the power
     /// derived from it): `bus_mv · num / den`. 1/1 for uncalibrated monitors.
     vbus_scale: (u32, u32),
+    /// Successful reads since boot. Consumers that must act on a *new* sample
+    /// (the CV servo) compare this for inequality; it is allowed to wrap.
+    seq: u32,
 }
 
 impl InaSense {
@@ -67,6 +70,7 @@ impl InaSense {
             next_probe: Instant::now(),
             last_good: None,
             vbus_scale,
+            seq: 0,
         }
     }
 
@@ -124,6 +128,7 @@ impl InaSense {
                 self.scale_vbus(&mut reading);
                 self.last = reading;
                 self.last_good = Some(Instant::now());
+                self.seq = self.seq.wrapping_add(1);
                 Some(reading)
             }
             None => {
@@ -145,6 +150,14 @@ impl InaSense {
     /// in a row. Use [`Self::held`] for anything the user reads off the screen.
     pub fn is_present(&self) -> bool {
         self.present
+    }
+
+    /// Monotonic count of successful reads since boot.
+    ///
+    /// Wraps at `u32::MAX`; callers only compare it for inequality, to know
+    /// whether the shared telemetry carries a sample they have not consumed.
+    pub fn seq(&self) -> u32 {
+        self.seq
     }
 
     /// True while this monitor's last sample is still fit to *show*: it decoded

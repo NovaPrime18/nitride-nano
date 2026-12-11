@@ -29,6 +29,8 @@
 //! (snapshot-then-render), which keeps the critical section short and follows
 //! the crate-wide lock order documented in [`crate::runtime`].
 
+use crate::ulog;
+
 use embassy_time::{Duration, Instant, Timer};
 
 use crate::board;
@@ -71,9 +73,9 @@ pub async fn ui_task(app_state: &'static AppStateMutex, i2c_bus: &'static I2cBus
     // firmware, so a failure here just leaves the task in its retry loop.
     let mut display_ready = bring_up(&mut ui, i2c_bus).await;
     if display_ready {
-        defmt::info!("Display init OK (one-shot)");
+        ulog::info!("Display init OK (one-shot)");
     } else {
-        defmt::error!("SSD1306 not answering; running headless, will retry");
+        ulog::error!("SSD1306 not answering; running headless, will retry");
     }
 
     let mut next = Instant::now();
@@ -99,7 +101,7 @@ pub async fn ui_task(app_state: &'static AppStateMutex, i2c_bus: &'static I2cBus
             if Instant::now() >= next_retry {
                 display_ready = bring_up(&mut ui, i2c_bus).await;
                 if display_ready {
-                    defmt::info!("Display init OK");
+                    ulog::info!("Display init OK");
                     retry_ms = RETRY_FIRST_MS;
                     last_screen = None;
                 } else {
@@ -147,7 +149,7 @@ pub async fn ui_task(app_state: &'static AppStateMutex, i2c_bus: &'static I2cBus
         if frame_us / 1000 > board::UI_REFRESH_MS as u32 && Instant::now() >= next_frame_warn {
             next_frame_warn = Instant::now() + Duration::from_secs(5);
             let flush_us = ui.last_flush_us();
-            defmt::warn!(
+            ulog::warn!(
                 "Display frame {} ms (draw {} ms + flush {} ms) with a {} ms refresh period - running at the frame rate, not the period",
                 frame_us / 1000,
                 (frame_us.saturating_sub(flush_us)) / 1000,
@@ -166,7 +168,7 @@ pub async fn ui_task(app_state: &'static AppStateMutex, i2c_bus: &'static I2cBus
                 last_screen = None;
                 if failed_frames >= RESYNC_AFTER_FAILED_FRAMES {
                     failed_frames = 0;
-                    defmt::warn!(
+                    ulog::warn!(
                         "Display stopped taking frames ({} in a row); re-initialising the panel once",
                         RESYNC_AFTER_FAILED_FRAMES
                     );

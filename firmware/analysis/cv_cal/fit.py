@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Fit the CV DAC map `VOUT = A - B*code` from an output-voltage sweep log.
+"""Fit the CV DAC map `VOUT = A - B*code` from an *archived* RTT sweep log.
 
-Phase 1 of the CV-accuracy plan (analysis/CV_CALIBRATION_PLAN.md): the firmware's
-`CFG -> OUTPUT V SWEEP` logs one line per point ending in `cv_code=NNN u12=NNNN`.
-This script pairs the commanded DAC code with the output INA228's (U12) bus
-voltage and least-squares fits the affine map, printing `board.rs`-ready
-constants plus the residual statistics (the residual is mostly the DAC's INL —
+Superseded for new runs by `fit_dmm.py` + the NVS dump (see BENCH.md §8), which
+also joins a 5.5-digit DMM. This script remains for old logs whose points end in
+`cv_code=NNN u12=NNNN`; it pairs the commanded DAC code with the output INA228
+(U12) bus voltage and least-squares fits the affine map, printing `board.rs`-
+ready constants plus residual statistics (the residual is mostly the DAC's INL —
 what the metrology servo, not the fit, will absorb).
 
 Usage:

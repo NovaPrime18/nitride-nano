@@ -4,6 +4,8 @@
 //! monitors (U9 input, U12 output) live on I2C2, while the SSD1306 and the TPS
 //! config EEPROM live on I2C4.
 
+use crate::ulog;
+
 use core::sync::atomic::{AtomicU32, Ordering};
 
 pub mod ina228;
@@ -37,7 +39,7 @@ pub fn i2c_error_label(e: embassy_stm32::i2c::Error) -> &'static str {
 pub fn note_i2c_error(counter: &AtomicU32, bus: &'static str, e: embassy_stm32::i2c::Error) -> u32 {
     let n = counter.fetch_add(1, Ordering::Relaxed) + 1;
     if n <= 8 || n % 64 == 0 {
-        defmt::warn!("I2C {} error #{}: {}", bus, n, i2c_error_label(e));
+        ulog::warn!("I2C {} error #{}: {}", bus, n, i2c_error_label(e));
     }
     n
 }
