@@ -134,6 +134,31 @@ impl CcDac {
         raw.saturating_add(range.offset_ma())
     }
 
+    /// Current change per DAC LSB, in nA, in the linear CTRL region.
+    ///
+    /// This is the plant gain the CC servo uses for its model-based step:
+    /// `Δcode = err_mA · 1e6 / na_per_lsb`. At ×1 it is ≈34.7 mA/LSB; at ×10 the
+    /// 20 mΩ effective shunt makes it ≈3.47 mA/LSB. In the 1.15–1.35 V CTRL
+    /// transition the real slope doubles, but the servo's residual there is
+    /// small and the second acquisition step absorbs the gain error.
+    pub fn na_per_lsb(range: CcRange) -> u32 {
+        let (g_series, g_vref, g_gnd) = Self::conductances();
+        let g_sum = g_series + g_vref + g_gnd;
+        let max_code = board::DAC_MAX_CODE as u64;
+        let vdac_nv = board::DAC_VREF_MV as u64 * 1_000_000 / max_code;
+        let ctrl_nv = vdac_nv * g_series / g_sum;
+        let sense_nv = ctrl_nv / 10;
+        // nV / mΩ = µA, so ×1000 gives nA.
+        (sense_nv * 1_000 / range.shunt_mohm() as u64) as u32
+    }
+
+    /// Program a user setpoint plus the CC servo trim. The trim is a code-domain
+    /// correction on top of the static map: positive raises the current limit.
+    pub fn set_current_with_trim(&mut self, i_set_ma: u32, range: CcRange, trim_lsb: i16) {
+        let nominal = Self::setpoint_to_code(i_set_ma, range) as i32;
+        self.code = (nominal + trim_lsb as i32).clamp(0, board::DAC_MAX_CODE as i32) as u16;
+    }
+
     /// Clamp a requested limit into the range the firmware can safely command:
     /// `range.set_min_ma()` … `range.set_max_ma()`. The theoretical shunt floor
     /// (`range.min_ma()`) is not used directly because one DAC code is ~40 mA at

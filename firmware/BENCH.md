@@ -164,12 +164,15 @@ input is self-explanatory.
 
 ## 7. CC sense range (`High-Gain`) and the CC map
 
-- [ ] Boot log prints **both** ranges: `cc range LowGain: R_eff=2 mOhm, ISMON 20 mV/A, settable 2600..20000 mA …` and `cc range HighGain: R_eff=20 mOhm, ISMON 200 mV/A, settable 350..5000 mA …`
+- [ ] Boot log prints **both** ranges: `cc range LowGain: R_eff=2 mOhm, ISMON 20 mV/A, settable 3750..20000 mA …` and `cc range HighGain: R_eff=20 mOhm, ISMON 200 mV/A, settable 465..5000 mA …` (the floors include the 3650/365 mA loop offsets).
 - [ ] Disabled with Iset ≤ 5 A: PB6 is **high** and the I-LIM screen badge reads `x10`
 - [ ] Disabled with Iset > 5 A: PB6 is **low** and the badge reads `x1`
 - [ ] **Deferred range change:** with the output running at 10 A (×1), turn the I-LIM knob down to 2 A. PB6 must **not** move while running; the badge reads `x1*` and the log says `HIGH-GAIN range change deferred`. The output must keep regulating and the CC limit must clamp to the ×1 settable floor (3.75 A with the 3650 mA loop offset), not to 2 A.
 - [ ] Disable and re-enable: PB6 now moves high during `Off`, the badge reads `x10`, and the 2 A limit is honoured
 - [ ] **Verify/re-fit the loop offsets.** `CC_CURRENT_OFFSET_MA_1X` / `_10X` are fitted at **3650 mA** / **365 mA** (EA2 input offset; the ×10 path attenuates it). Set two low setpoints in each range, read the drawn current from the output INA228, and confirm the intercept `actual − setpoint`; adjust the constant if it differs. Then re-check a mid-range point — a 6 A ×1 setpoint must draw ~6 A, not ~10 A.
+- [ ] **CC servo**: with a load in CV/CR that demands more than I-LIM (so the supply, not the load, is the limiter), the `cc servo: acquire` line appears, then `settled` with a small trim. `supply[ctl]` shows `cc_trim=… cc_servo=track`; the U12 current holds the setpoint within ~35 mA at ×1 (~20 mA at ×10, one DAC LSB). Back the load off: the mode returns to CV and the trim resets to 0. A `TRIM CLAMPED` line means the static map needs the CC sweep.
+- [ ] **CC sweep**: put the load in **CV or CR, not CC**, set V-SET above its CV point, then `CFG → CC SWEEP 5.5-10A`, confirm. It must log 46 `run cc:` points from 5500 to 10000 mA in 100 mA steps with `cc_active=1`, `cc_trim=0` (servo frozen), and restore the original V-SET/I-LIM at the end. It must save the run to NVS (the OLED ends in `SAVING` → `DONE`); `CFG → NVS DUMP` must stream a `profile=CC STAIR` CSV with `iset_ma`/`cc_code`/`cc_trim` columns and `cc_sweep=1 cc_units=ma` in its header.
+- [ ] Compare `run cc:` `iout_ina` against the DMM/load reading at a few points; the difference is the U12/ISMON calibration reference for the next map fit.
 - [ ] `ISENSE_ZERO_MV`: enable with no load in **each** range and confirm the `isense:` line's `zero` field still matches. The chip's 0.25 V ISMON offset is range-independent, but the mux's common-mode step can shift it slightly.
 - [ ] Cross-check the two current paths at a few loads: `filt_i` (ADC/ISMON, range-scaled) should track `iout_ina` (R96 shunt) within the ISMON spec
 

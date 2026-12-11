@@ -279,6 +279,57 @@ pub const CV_SERVO_STUCK_PCT: u32 = 20;
 /// When the trim saturates here the static map needs (re-)calibrating.
 pub const CV_SERVO_MAX_TRIM_LSB: i16 = 32;
 
+// ---------------------------------------------------------------------------
+// CC metrology servo (U12 current trim, analogous to the CV servo)
+// ---------------------------------------------------------------------------
+
+/// Enable the CC metrology servo. In CC mode it trims the CC DAC against the
+/// output INA228's current so the drawn current follows the I-LIM setpoint even
+/// when the open-loop CTRL/DAC map is off.
+pub const CC_SERVO_ENABLE: bool = true;
+
+/// Minimum time between a CC DAC change and the first U12 current sample the
+/// servo will trust. Same reasoning as [`CV_SERVO_MIN_SETTLE_MS`]: two INA228
+/// conversion periods plus one poll, so the sample is fully post-change.
+pub const CC_SERVO_MIN_SETTLE_MS: u64 = 150;
+
+/// Two consecutive fresh U12 current samples within this many mA are "stable".
+/// The INA228 current resolution is ~38 µA LSB; this is noise/ripple margin.
+pub const CC_SERVO_STABLE_MA: u32 = 30;
+
+/// Consecutive quiet samples required before judging the error.
+pub const CC_SERVO_STABLE_SAMPLES: u8 = 2;
+
+/// Stop threshold, mA. The actual threshold is at least one DAC LSB
+/// (see [`CcDac::ua_per_lsb`]) so a single-code step always lands inside it.
+pub const CC_SERVO_DEADBAND_MA: u32 = 20;
+
+/// Maximum model-based corrections in one acquisition.
+pub const CC_SERVO_MAX_ACQUIRE_STEPS: u8 = 3;
+
+/// Largest CC trim correction per acquisition step, in DAC codes. At ×1 one
+/// code is ~35 mA, so 48 codes ≈ 1.7 A; a 2 A map error closes in two steps.
+/// At ×10 the same 48 codes ≈ 0.17 A.
+pub const CC_SERVO_MAX_STEP_LSB: i32 = 48;
+
+/// After acquisition, remove slow drift at most this often / this many codes.
+pub const CC_SERVO_TRACK_PERIOD_MS: u64 = 1_000;
+pub const CC_SERVO_TRACK_MAX_STEP_LSB: i32 = 4;
+
+/// A measured current movement below this percentage of the model's expected
+/// movement means the loop did not follow the trim (load no longer in CC, or a
+/// bad sample); the servo then holds rather than winding up.
+pub const CC_SERVO_STUCK_PCT: u32 = 20;
+
+/// Total servo authority, in CC DAC codes. At ×1 160 codes ≈ 5.5 A; at ×10
+/// ≈ 0.55 A. Enough for the uncalibrated map and the part-to-part EA2 offset,
+/// but bounded so a bad sample cannot command an unsafe limit.
+pub const CC_SERVO_MAX_TRIM_LSB: i16 = 160;
+
+/// A change in the effective current target larger than this resets the trim;
+/// it is a new operating point, not drift.
+pub const CC_SERVO_TARGET_TOL_MA: u32 = 20;
+
 /// How often the supply supervisor prints its consolidated `supply:` diagnostic.
 /// One second gives a slow enough scroll to read while still catching a fault or
 /// mode change within a second of the event; edge-triggered events (faults, a
@@ -334,8 +385,10 @@ pub const IOUT_TRIP_MARGIN_PCT: u32 = 115;
 // policy), with hysteresis so a load sitting on the boundary cannot make the
 // mode chatter.
 //
-// Entry needs *both* a current at the limit and a real output droop: a load at
-// 99 % of I-LIM with the voltage still in regulation is CV, not CC.
+// Entry is a real output droop plus *either* a current near the limit, or a
+// deep sag with a substantial current. The second path is what catches an
+// uncalibrated CC map whose actual limit is well below the setpoint (e.g. 8 A
+// for 10 A) before the static fit/servo has closed the gap.
 /// Current (percent of the active `i_limit`) that counts as "the load is
 /// asking for more than the setpoint" on the way into CC.
 pub const CC_AUTO_ENTER_PCT: u32 = 98;
@@ -347,6 +400,17 @@ pub const CC_AUTO_EXIT_PCT: u32 = 90;
 /// Output must sag below this percentage of V-SET before a current at the limit
 /// is treated as a genuine CC crossover rather than normal CV load regulation.
 pub const CC_AUTO_DROOP_PCT: u32 = 95;
+
+/// A *deep* output sag (below [`VOUT_SAG_PCT`]) plus at least this much of the
+/// commanded current is also a CC crossover.
+///
+/// This is what makes the servo and the auto mode work before the CC map is
+/// calibrated: if the chip's actual limit is 8 A for a 10 A setpoint, the
+/// current is only 80 % of `i_limit`, so the 98 % entry test alone would never
+/// see it. The voltage droop is the independent evidence that the output is
+/// current-limited (or collapsed); the servo's "did the current follow?"
+/// check then rejects a sag that is not actually the CC loop.
+pub const CC_ACTIVE_MIN_PCT: u32 = 50;
 
 /// Output must recover above this percentage of V-SET to leave automatic CC
 /// when the current has already fallen (the voltage-side half of the exit
@@ -1405,6 +1469,33 @@ pub const RUN_PREAMBLE_MS: u64 = 3_000;
 /// node only bleeds at ~1 V/s, so a run started from a high output should be
 /// discharged first (the start log warns).
 pub const RUN_PARK_MS: u64 = 1_500;
+
+/// CC calibration staircase: `CFG → CC SWEEP 5.5-10A`.
+///
+/// Steps the current setpoint from [`RUN_CC_START_MA`] to [`RUN_CC_END_MA`] in
+/// [`RUN_CC_STEP_MA`] steps with the output forced into CC. The CC servo is
+/// frozen during the run so the logged `cc_code` is the raw map; the U12
+/// current is the reference. The sweep uses the V-SET that was active when it
+/// was armed as the voltage ceiling — set it above the electronic load's CV
+/// point before starting (the load holds the voltage, the supply limits current).
+pub const RUN_CC_START_MA: u32 = 5_500;
+pub const RUN_CC_END_MA: u32 = 10_000;
+pub const RUN_CC_STEP_MA: u32 = 100;
+/// Inclusive point count: 5.5, 5.6, … 10.0 A.
+pub const RUN_CC_POINTS: u16 = ((RUN_CC_END_MA - RUN_CC_START_MA) / RUN_CC_STEP_MA + 1) as u16;
+/// Timing per CC point: settle, then a measurement window; the first point also
+/// waits for the output sequencer to finish its ramp/switch-on.
+/// 46 points × (0.5 + 1.0) s + one 2.5 s start delay ≈ 71 s.
+pub const RUN_CC_SETTLE_MS: u64 = 500;
+pub const RUN_CC_MEASURE_MS: u64 = 1_000;
+pub const RUN_CC_DWELL_MS: u64 = RUN_CC_SETTLE_MS + RUN_CC_MEASURE_MS;
+pub const RUN_CC_START_DELAY_MS: u64 = 2_500;
+/// Park time before a CC sweep. Longer than [`RUN_PARK_MS`] so a disable that
+/// started from a running output (the 2 s rev3 sequence) has finished before
+/// the first current point is enabled.
+pub const RUN_CC_PARK_MS: u64 = 3_000;
+/// The CC sweep needs at least this V-SET to give the load voltage headroom.
+pub const RUN_CC_MIN_VSET_MV: u32 = 5_000;
 
 /// Log cadence. The output INA228 is republished every 60 ms, so this is the
 /// full U12 rate (~16.7 Hz). A 1 V/s ramp then fills ~1750 records.

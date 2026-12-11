@@ -56,7 +56,10 @@ use crate::hal::converter_enable::ConverterEnable;
 use crate::hal::high_gain::HighGain;
 use crate::hal::load_enable::LoadEnable;
 use crate::hal::output_switch::OutputSwitch;
-use crate::state::{CvServoState, Fault, OutInaTelemetry, RunMode, RunProfile, SupplyMode, SweepPhase};
+use crate::state::{
+    CcServoState, CvServoState, Fault, OutInaTelemetry, RunMode, RunProfile, SupplyMode,
+    SweepPhase,
+};
 
 /// How the CV metrology servo is currently acting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -415,6 +418,345 @@ impl CvServo {
     }
 }
 
+/// How the CC metrology servo is acting. Mirrors [`CvServoMode`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CcServoMode {
+    Idle,
+    Acquire,
+    Track,
+}
+
+impl From<CcServoMode> for CcServoState {
+    fn from(m: CcServoMode) -> Self {
+        match m {
+            CcServoMode::Idle => CcServoState::Idle,
+            CcServoMode::Acquire => CcServoState::Acquire,
+            CcServoMode::Track => CcServoState::Track,
+        }
+    }
+}
+
+impl CcServoMode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Acquire => "acq",
+            Self::Track => "track",
+        }
+    }
+}
+
+/// CC metrology servo: the outer loop that trims the CC DAC against the output
+/// INA228 (U12) current.
+///
+/// The static map (`CcDac`) plus the loop offset is the feedforward path. This
+/// loop removes what the map cannot know — the part-to-part EA2 offset, DAC
+/// INL, temperature drift, and the difference between the chip's shunt and
+/// U12's calibrated reading. It is the current-domain analogue of [`CvServo`].
+///
+/// It only acts while the hardware is actually current-limiting
+/// (`cc_active`), so it never tries to "correct" a current the load is not
+/// drawing. Acquisition is model-based: wait for two quiet U12 samples, then
+/// one `Δcode = err / (nA per LSB)` step; a second step absorbs gain error.
+struct CcServo {
+    mode: CcServoMode,
+    /// Effective current limit this trim belongs to.
+    target_ma: u32,
+    range: CcRange,
+    /// Accumulated trim in CC DAC codes. `code = nominal + trim`, so a positive
+    /// trim raises the current limit.
+    trim_lsb: i16,
+    last_seq: u32,
+    last_sample_ma: u32,
+    stable_samples: u8,
+    deadline: Instant,
+    acquire_started: Instant,
+    steps: u8,
+    current_before_ma: u32,
+    expected_delta_ma: i32,
+    stuck: bool,
+    last_track: Instant,
+    clamp_logged: bool,
+}
+
+impl CcServo {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            mode: CcServoMode::Idle,
+            target_ma: 0,
+            range: CcRange::LowGain,
+            trim_lsb: 0,
+            last_seq: 0,
+            last_sample_ma: 0,
+            stable_samples: 0,
+            deadline: now,
+            acquire_started: now,
+            steps: 0,
+            current_before_ma: 0,
+            expected_delta_ma: 0,
+            stuck: false,
+            last_track: now,
+            clamp_logged: false,
+        }
+    }
+
+    /// Park on the static map and forget the old target's trim.
+    fn reset(&mut self, target_ma: u32, range: CcRange, now: Instant) {
+        self.mode = CcServoMode::Idle;
+        self.target_ma = target_ma;
+        self.range = range;
+        self.trim_lsb = 0;
+        self.last_sample_ma = 0;
+        self.stable_samples = 0;
+        self.steps = 0;
+        self.expected_delta_ma = 0;
+        self.stuck = false;
+        self.clamp_logged = false;
+        self.last_track = now;
+        self.deadline = now;
+        self.acquire_started = now;
+    }
+
+    /// Start a fresh acquisition, discarding the old trim.
+    fn begin_acquire(&mut self, out: &OutInaTelemetry, now: Instant) {
+        self.mode = CcServoMode::Acquire;
+        self.trim_lsb = 0;
+        self.last_seq = out.sample_seq;
+        self.last_sample_ma = out.current_ma.unsigned_abs();
+        self.stable_samples = 0;
+        self.deadline = now + Duration::from_millis(board::CC_SERVO_MIN_SETTLE_MS);
+        self.acquire_started = now;
+        self.steps = 0;
+        self.current_before_ma = self.last_sample_ma;
+        self.expected_delta_ma = 0;
+        self.stuck = false;
+        self.last_track = now;
+        self.clamp_logged = false;
+        ulog::info!(
+            "cc servo: acquire (target={} mA, iout_ina={} mA, trim={} lsb, range={:?})",
+            self.target_ma,
+            self.last_sample_ma,
+            self.trim_lsb,
+            self.range
+        );
+    }
+
+    /// Re-measure without discarding the accumulated trim.
+    fn reacquire(&mut self, out: &OutInaTelemetry, now: Instant) {
+        self.mode = CcServoMode::Acquire;
+        self.last_seq = out.sample_seq;
+        self.last_sample_ma = out.current_ma.unsigned_abs();
+        self.stable_samples = 0;
+        self.deadline = now + Duration::from_millis(board::CC_SERVO_MIN_SETTLE_MS);
+        self.acquire_started = now;
+        self.steps = 0;
+        self.current_before_ma = self.last_sample_ma;
+        self.expected_delta_ma = 0;
+        self.stuck = false;
+        self.clamp_logged = false;
+    }
+
+    /// Stop threshold in mA, at least one DAC LSB so a one-code step always
+    /// lands inside it.
+    fn deadband_ma(&self) -> u32 {
+        let lsb_ma = (CcDac::na_per_lsb(self.range) as u64 + 500_000) / 1_000_000;
+        board::CC_SERVO_DEADBAND_MA.max(lsb_ma as u32)
+    }
+
+    /// One model-based correction, or the decision to stop.
+    fn step(&mut self, out: &OutInaTelemetry, now: Instant) {
+        self.last_seq = out.sample_seq;
+
+        if now < self.deadline {
+            return;
+        }
+
+        let actual = out.current_ma.unsigned_abs();
+        if self.stable_samples == 0 {
+            self.last_sample_ma = actual;
+            self.stable_samples = 1;
+            return;
+        }
+        if actual.abs_diff(self.last_sample_ma) <= board::CC_SERVO_STABLE_MA {
+            self.stable_samples = self.stable_samples.saturating_add(1);
+        } else {
+            self.stable_samples = 1;
+        }
+        self.last_sample_ma = actual;
+        if self.stable_samples < board::CC_SERVO_STABLE_SAMPLES {
+            return;
+        }
+
+        let err_ma = self.target_ma as i64 - actual as i64;
+        let deadband = self.deadband_ma() as u64;
+        if err_ma.unsigned_abs() <= deadband {
+            self.mode = CcServoMode::Track;
+            self.last_track = now;
+            ulog::info!(
+                "cc servo: settled after {} ms of acquisition, err={} mA, trim={} lsb (target={} iout_ina={}, {} step(s))",
+                now.duration_since(self.acquire_started).as_millis(),
+                err_ma,
+                self.trim_lsb,
+                self.target_ma,
+                actual,
+                self.steps
+            );
+            return;
+        }
+
+        if self.steps > 0 {
+            let moved = actual as i32 - self.current_before_ma as i32;
+            let expected = self.expected_delta_ma;
+            let expected_abs = expected.unsigned_abs();
+            let followed = expected_abs == 0
+                || (moved.signum() == expected.signum()
+                    && moved.unsigned_abs() * 100 >= expected_abs * board::CC_SERVO_STUCK_PCT);
+            if !followed {
+                self.stuck = true;
+                ulog::warn!(
+                    "cc servo: current did not follow the trim (expected {} mA, saw {} mA at {} mA) - holding trim; the load may have left CC",
+                    expected,
+                    moved,
+                    actual
+                );
+            }
+        }
+
+        if self.stuck || self.steps >= board::CC_SERVO_MAX_ACQUIRE_STEPS {
+            self.mode = CcServoMode::Track;
+            self.last_track = now;
+            ulog::warn!(
+                "cc servo: holding trim={} lsb after {} step(s), err={} mA (target={} iout_ina={}) - {}",
+                self.trim_lsb,
+                self.steps,
+                err_ma,
+                self.target_ma,
+                actual,
+                if self.stuck {
+                    "current cannot follow"
+                } else {
+                    "step budget spent"
+                }
+            );
+            return;
+        }
+
+        let na = CcDac::na_per_lsb(self.range) as i64;
+        let num = err_ma * 1_000_000;
+        let mut step = if num >= 0 {
+            (num + na / 2) / na
+        } else {
+            (num - na / 2) / na
+        };
+        step = step.clamp(
+            -(board::CC_SERVO_MAX_STEP_LSB as i64),
+            board::CC_SERVO_MAX_STEP_LSB as i64,
+        );
+        if step == 0 {
+            step = if err_ma > 0 { 1 } else { -1 };
+        }
+
+        let wanted = self.trim_lsb as i64 + step;
+        let clamped = wanted.clamp(
+            -(board::CC_SERVO_MAX_TRIM_LSB as i64),
+            board::CC_SERVO_MAX_TRIM_LSB as i64,
+        );
+        if clamped != wanted && !self.clamp_logged {
+            self.clamp_logged = true;
+            ulog::warn!(
+                "cc servo: TRIM CLAMPED at {} lsb ({} lsb of authority) - the CC map is off by more than the servo can correct; run the CC sweep",
+                board::CC_SERVO_MAX_TRIM_LSB,
+                board::CC_SERVO_MAX_TRIM_LSB
+            );
+        }
+        let applied = clamped - self.trim_lsb as i64;
+        if applied == 0 {
+            self.mode = CcServoMode::Track;
+            self.last_track = now;
+            return;
+        }
+
+        self.trim_lsb = clamped as i16;
+        self.steps = self.steps.saturating_add(1);
+        self.current_before_ma = actual;
+        self.expected_delta_ma = (applied * na / 1_000_000) as i32;
+        self.deadline = now + Duration::from_millis(board::CC_SERVO_MIN_SETTLE_MS);
+        self.stable_samples = 0;
+        self.last_sample_ma = actual;
+
+        ulog::info!(
+            "cc servo: acquire err={} mA -> trim={} lsb ({} code, expected {} mA; target={} iout_ina={})",
+            err_ma,
+            self.trim_lsb,
+            applied,
+            self.expected_delta_ma,
+            self.target_ma,
+            actual
+        );
+    }
+
+    /// Slow drift removal after acquisition.
+    fn track(&mut self, out: &OutInaTelemetry, now: Instant) {
+        self.last_seq = out.sample_seq;
+
+        let actual = out.current_ma.unsigned_abs();
+        let err_ma = self.target_ma as i64 - actual as i64;
+        let deadband = self.deadband_ma() as u64;
+        if err_ma.unsigned_abs() <= deadband {
+            self.last_track = now;
+            return;
+        }
+        if err_ma.unsigned_abs() > deadband * 3 {
+            self.reacquire(out, now);
+            return;
+        }
+        if now.duration_since(self.last_track).as_millis() < board::CC_SERVO_TRACK_PERIOD_MS {
+            return;
+        }
+        self.last_track = now;
+
+        let na = CcDac::na_per_lsb(self.range) as i64;
+        let num = err_ma * 1_000_000;
+        let mut step = if num >= 0 {
+            (num + na / 2) / na
+        } else {
+            (num - na / 2) / na
+        };
+        step = step.clamp(
+            -(board::CC_SERVO_TRACK_MAX_STEP_LSB as i64),
+            board::CC_SERVO_TRACK_MAX_STEP_LSB as i64,
+        );
+        if step == 0 {
+            return;
+        }
+        let wanted = self.trim_lsb as i64 + step;
+        let clamped = wanted.clamp(
+            -(board::CC_SERVO_MAX_TRIM_LSB as i64),
+            board::CC_SERVO_MAX_TRIM_LSB as i64,
+        );
+        if clamped != wanted && !self.clamp_logged {
+            self.clamp_logged = true;
+            ulog::warn!(
+                "cc servo: TRIM CLAMPED at {} lsb - the CC map needs (re-)calibrating",
+                board::CC_SERVO_MAX_TRIM_LSB
+            );
+        }
+        let applied = clamped - self.trim_lsb as i64;
+        if applied != 0 {
+            self.trim_lsb = clamped as i16;
+            ulog::info!(
+                "cc servo: track err={} mA -> trim={} lsb ({} code; target={} iout_ina={})",
+                err_ma,
+                self.trim_lsb,
+                applied,
+                self.target_ma,
+                actual
+            );
+        }
+    }
+}
+
 /// Owns the CV and CC DAC state machines, the rev3 power-up sequencer, and the
 /// fault policy.
 pub struct SupplyController {
@@ -455,6 +797,8 @@ pub struct SupplyController {
     // -----------------------------------------------------------------
     /// The trim state machine and its accumulated correction.
     cv_servo: CvServo,
+    /// The CC current-trim state machine and its accumulated correction.
+    cc_servo: CcServo,
     /// CV DAC target computed last tick, to detect slew-settled.
     cv_last_target: u16,
     /// Last (range, setpoint-wants) pair used for the deferred-range-change warning,
@@ -503,6 +847,7 @@ impl SupplyController {
             sense_open_since: None,
             sense_last_suspect: None,
             cv_servo: CvServo::new(),
+            cc_servo: CcServo::new(),
             cv_last_target: board::DAC_MAX_CODE,
             last_range_deferred: false,
             last_log: Instant::now(),
@@ -599,17 +944,31 @@ impl SupplyController {
         // "The load wants more than I-LIM": current at the ceiling *and* the
         // output has actually fallen away from the setpoint. A load just under
         // the limit keeps its voltage and stays CV.
-        let demand = running
-            && i_limit > 0
-            && (i_best_ma as u64) * 100 >= (i_limit as u64) * board::CC_AUTO_ENTER_PCT as u64
-            && (tele.vout_mv as u64) * 100 < (vset as u64) * board::CC_AUTO_DROOP_PCT as u64;
+        let vout = tele.vout_mv as u64;
+        let vset64 = vset as u64;
+        let i_limit64 = i_limit as u64;
+        let i_best64 = i_best_ma as u64;
 
-        // Release on either side of the hysteresis: current well below the
-        // limit, or the output has recovered. `!running` parks the state too.
+        let drooped = vout * 100 < vset64 * board::CC_AUTO_DROOP_PCT as u64;
+        let deep_sag = vout * 100 < vset64 * board::VOUT_SAG_PCT as u64;
+        let at_limit = i_best64 * 100 >= i_limit64 * board::CC_AUTO_ENTER_PCT as u64;
+        let significant = i_best64 * 100 >= i_limit64 * board::CC_ACTIVE_MIN_PCT as u64;
+
+        // A current near the limit with any droop is the normal crossover. A
+        // deep sag plus a substantial current is also CC — this is what catches
+        // an uncalibrated map whose actual limit is well below the setpoint
+        // (e.g. 8 A for 10 A) before the static fit/servo has closed the gap.
+        let demand = running && i_limit > 0 && drooped && (at_limit || (deep_sag && significant));
+
+        // Release when the output has recovered, or when the current is well
+        // below the limit *and* the output is no longer deeply sagging. A deep
+        // sag keeps the state in CC even if the measured current is low: the
+        // voltage is the independent evidence that the loop is out of
+        // regulation, and the servo's stuck check will hold if it is not CC.
         let released = !running
             || i_limit == 0
-            || (i_best_ma as u64) * 100 < (i_limit as u64) * board::CC_AUTO_EXIT_PCT as u64
-            || (tele.vout_mv as u64) * 100 >= (vset as u64) * board::CC_AUTO_RECOVER_PCT as u64;
+            || vout * 100 >= vset64 * board::CC_AUTO_RECOVER_PCT as u64
+            || (i_best64 * 100 < i_limit64 * board::CC_AUTO_EXIT_PCT as u64 && !deep_sag);
 
         if demand {
             self.cc_demand_since.get_or_insert(now);
@@ -653,10 +1012,11 @@ impl SupplyController {
                 if entered {
                     app.supply.mode = SupplyMode::Cc;
                     self.cc_release_since = None;
+                    let pct = i_best_ma.saturating_mul(100) / i_limit.max(1);
                     ulog::info!(
-                        "supply: automatic CV->CC crossover: iout={} mA at {}% of i_limit={} mA, vout={} mV below {}% of vset={} mV",
+                        "supply: automatic CV->CC crossover: iout={} mA ({}% of i_limit={} mA), vout={} mV below {}% of vset={} mV",
                         i_best_ma,
-                        board::CC_AUTO_ENTER_PCT,
+                        pct,
                         i_limit,
                         tele.vout_mv,
                         board::CC_AUTO_DROOP_PCT,
@@ -1080,6 +1440,9 @@ impl SupplyController {
                     // the *settled* state, then the trim folds into the slew
                     // target below (it never steps the DAC around the limiter).
                     self.cv_servo_tick(app, out.stage);
+                    // CC metrology servo: only steers while the hardware is
+                    // current-limiting; its trim is applied to the CC DAC below.
+                    self.cc_servo_tick(app, out.stage, i_limit, range);
 
                     // Open-loop CV from the setpoint via the (inverted) map,
                     // with the DAC code slewed at most
@@ -1144,7 +1507,10 @@ impl SupplyController {
                         );
                     }
                     self.last_cc_below_floor = below_floor;
-                    self.cc.set_current(cc_eff, range);
+                    // The static map/offset sets the operating point; the CC
+                    // servo's code-domain trim removes the residual U12 error.
+                    self.cc
+                        .set_current_with_trim(cc_eff, range, self.cc_servo.trim_lsb);
                     dac_cc.set(Value::Bit12Right(self.cc.code));
                     app.supply.dac_cc_code = self.cc.code;
 
@@ -1223,11 +1589,16 @@ impl SupplyController {
         // setpoint is being current-limited by the hardware CC loop. Gated on
         // the load path being closed: the return shunt carries no meaningful
         // current until `PWR_G` does.
+        let vout = tele.vout_mv as u64;
+        let vset = app.supply.v_set_mv as u64;
+        let deep_sag = vout * 100 < vset * board::VOUT_SAG_PCT as u64;
         let cc_active = enabled
             && matches!(out.stage, Stage::SwitchOn | Stage::Running)
             && i_limit > 0
-            && i_best_ma * 100 >= i_limit * 90
-            && tele.vout_mv < app.supply.v_set_mv * 95 / 100;
+            && vout * 100 < vset * board::CC_AUTO_DROOP_PCT as u64
+            && ((i_best_ma as u64) * 100 >= (i_limit as u64) * 90
+                || (deep_sag
+                    && (i_best_ma as u64) * 100 >= (i_limit as u64) * board::CC_ACTIVE_MIN_PCT as u64));
         app.supply.cc_active = cc_active;
 
         // Out of regulation: enabled, has a setpoint, but the output is well
@@ -1252,6 +1623,8 @@ impl SupplyController {
         // reset it), not a value derived from the map.
         app.supply.cv_trim_lsb = self.cv_servo.trim_lsb;
         app.supply.cv_servo = self.cv_servo.mode.into();
+        app.supply.cc_trim_lsb = self.cc_servo.trim_lsb;
+        app.supply.cc_servo = self.cc_servo.mode.into();
 
         self.log(
             app,
@@ -1375,6 +1748,73 @@ impl SupplyController {
             CvServoMode::Acquire => self.cv_servo.step(&tele.out_ina, now),
             CvServoMode::Track => self.cv_servo.track(&tele.out_ina, now),
             CvServoMode::Idle => {}
+        }
+    }
+
+    /// CC metrology servo: trim the CC DAC so the U12 current matches the
+    /// effective current limit while the hardware is actually current-limiting.
+    ///
+    /// A hard gate break (CV mode, U12 missing, sweep, output not Running, or a
+    /// new target/range) parks the trim at zero and returns the loop to the
+    /// static map. A temporary loss of `cc_active` (load briefly under the
+    /// limit) only stops stepping and **keeps** the trim, so the correction is
+    /// still there when the load returns; resetting it on every boundary tick
+    /// would make the current chatter.
+    fn cc_servo_tick(
+        &mut self,
+        app: &crate::state::AppState,
+        stage: Stage,
+        i_limit: u32,
+        range: CcRange,
+    ) {
+        let tele = app.telemetry;
+        let target = CcDac::clamp_current(i_limit, range);
+        let now = Instant::now();
+
+        let gate_ok = board::CC_SERVO_ENABLE
+            && stage == Stage::Running
+            && app.supply.mode == SupplyMode::Cc
+            && tele.out_ina.ok
+            && target > 0
+            && app.sweep.phase == SweepPhase::Off;
+
+        if !gate_ok
+            || target.abs_diff(self.cc_servo.target_ma) > board::CC_SERVO_TARGET_TOL_MA
+            || range != self.cc_servo.range
+        {
+            if self.cc_servo.mode != CcServoMode::Idle || self.cc_servo.trim_lsb != 0 {
+                ulog::info!(
+                    "cc servo: reset to the map (trim={} lsb, mode={}; target={} mA range={:?})",
+                    self.cc_servo.trim_lsb,
+                    self.cc_servo.mode.label(),
+                    target,
+                    range
+                );
+            }
+            self.cc_servo.reset(target, range, now);
+            return;
+        }
+
+        // Published later in this same tick; last tick's verdict is right for an
+        // outer loop. No trim motion while the load is not actually limiting;
+        // the accumulated trim is held.
+        if !app.supply.cc_active {
+            return;
+        }
+
+        if self.cc_servo.mode == CcServoMode::Idle {
+            self.cc_servo.begin_acquire(&tele.out_ina, now);
+            return;
+        }
+
+        if tele.out_ina.sample_seq == self.cc_servo.last_seq {
+            return;
+        }
+
+        match self.cc_servo.mode {
+            CcServoMode::Acquire => self.cc_servo.step(&tele.out_ina, now),
+            CcServoMode::Track => self.cc_servo.track(&tele.out_ina, now),
+            CcServoMode::Idle => {}
         }
     }
 
@@ -1506,7 +1946,7 @@ impl SupplyController {
         let vout_err = tele.vout_mv as i64 - app.supply.v_set_mv as i64;
         let cv_code = self.cv.code;
         ulog::info!(
-            "supply[ctl]: mode={} stage={} range={:?} en={} pd_park={} fault={} vset={} iset={} cv_code={} map_vout={} trim={} servo={} cc_code={} ctrl_mv={} cc_est={}",
+            "supply[ctl]: mode={} stage={} range={:?} en={} pd_park={} fault={} vset={} iset={} cv_code={} map_vout={} trim={} servo={} cc_code={} ctrl_mv={} cc_est={} cc_trim={} cc_servo={}",
             Self::mode_str(app.supply.mode),
             stage.label(),
             range,
@@ -1521,7 +1961,9 @@ impl SupplyController {
             self.cv_servo.mode.label(),
             self.cc.code,
             CcDac::ctrl_mv_for_code(self.cc.code),
-            CcDac::estimated_current_ma(self.cc.code, range)
+            CcDac::estimated_current_ma(self.cc.code, range),
+            self.cc_servo.trim_lsb,
+            self.cc_servo.mode.label()
         );
         ulog::info!(
             "supply[lim]: i_cap={} p_cap={} i_power_cap={} i_limit={} power_clamped={} cc_active={}",

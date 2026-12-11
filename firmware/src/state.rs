@@ -206,6 +206,7 @@ pub enum CfgItem {
     CalRamp,
     PerfStaircase,
     PerfRamp,
+    CcSweep,
     NvsDump,
     CalClear,
 }
@@ -220,6 +221,7 @@ impl CfgItem {
             CfgItem::CalRamp => "CAL RAMP",
             CfgItem::PerfStaircase => "PERF STAIRCASE",
             CfgItem::PerfRamp => "PERF RAMP",
+            CfgItem::CcSweep => "CC SWEEP 5.5-10A",
             CfgItem::NvsDump => "NVS DUMP",
             CfgItem::CalClear => "CAL CLEAR",
         }
@@ -227,12 +229,13 @@ impl CfgItem {
 }
 
 /// Fullscreen CFG list contents, in display order.
-pub const CFG_ITEMS: [CfgItem; 7] = [
+pub const CFG_ITEMS: [CfgItem; 8] = [
     CfgItem::EepromWrite,
     CfgItem::CalStaircase,
     CfgItem::CalRamp,
     CfgItem::PerfStaircase,
     CfgItem::PerfRamp,
+    CfgItem::CcSweep,
     CfgItem::NvsDump,
     CfgItem::CalClear,
 ];
@@ -278,6 +281,9 @@ pub enum RunProfile {
     Staircase = 0,
     /// Preamble step to 5 V, then a continuous up/down ramp.
     Ramp = 1,
+    /// CC staircase: 5.5 A → 10.0 A in 0.1 A steps, output held in CC. Logs
+    /// the raw CC code and the U12 current for the initial map fit.
+    CcStaircase = 2,
 }
 
 impl RunProfile {
@@ -285,6 +291,7 @@ impl RunProfile {
         match v {
             0 => Some(Self::Staircase),
             1 => Some(Self::Ramp),
+            2 => Some(Self::CcStaircase),
             _ => None,
         }
     }
@@ -293,6 +300,7 @@ impl RunProfile {
         match self {
             Self::Staircase => "STAIR",
             Self::Ramp => "RAMP",
+            Self::CcStaircase => "CC STAIR",
         }
     }
 }
@@ -685,6 +693,37 @@ impl CvServoState {
     }
 }
 
+/// Phase of the CC metrology servo (the U12 current trim in CC mode).
+/// Deliberately the same shape as [`CvServoState`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum CcServoState {
+    /// Not steering: the static CC map (plus its offset) commands the limit.
+    #[default]
+    Idle,
+    /// Settling, then one or more model-based corrections.
+    Acquire,
+    /// Slow drift removal after acquisition.
+    Track,
+}
+
+impl CcServoState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Acquire => "acq",
+            Self::Track => "track",
+        }
+    }
+
+    pub fn code(self) -> u16 {
+        match self {
+            Self::Idle => 0,
+            Self::Acquire => 1,
+            Self::Track => 2,
+        }
+    }
+}
+
 /// Setpoints, slew state, and caps for the programmable output stage.
 #[derive(Clone, Copy, Debug)]
 pub struct SupplyState {
@@ -742,6 +781,11 @@ pub struct SupplyState {
     pub cv_trim_lsb: i16,
     /// Current CV servo phase.
     pub cv_servo: CvServoState,
+    /// Accumulated CC servo trim, in CC DAC codes (positive raises the current
+    /// limit). Only nonzero while the CC servo is actively steering.
+    pub cc_trim_lsb: i16,
+    /// Current CC servo phase.
+    pub cc_servo: CcServoState,
 }
 
 impl Default for SupplyState {
@@ -771,6 +815,8 @@ impl Default for SupplyState {
             dac_cc_code: 0,
             cv_trim_lsb: 0,
             cv_servo: CvServoState::Idle,
+            cc_trim_lsb: 0,
+            cc_servo: CcServoState::Idle,
         }
     }
 }

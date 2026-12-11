@@ -57,7 +57,7 @@ use embassy_usb::UsbDevice;
 use heapless::String;
 
 use crate::nvs;
-use crate::state::DumpState;
+use crate::state::{DumpState, RunProfile};
 use crate::ulog;
 
 /// CDC-ACM bulk endpoint size for full speed.
@@ -181,10 +181,12 @@ async fn dump(sender: &mut Sender<'static, UsbDriver>) {
     let h = run.header;
     let verified = run.verified_len();
 
+    let cc = h.profile == RunProfile::CcStaircase;
+    let cc_note = if cc { " cc_sweep=1 cc_units=ma" } else { "" };
     let mut s: String<512> = String::new();
     let _ = write!(
         s,
-        "# nitride-nano run={} mode={} profile={} flags={} samples={} verified={} duration_ms={} start_mv={} end_mv={} step_mv={} dwell_ms={} settle_ms={} ramp_mv_s={} preamble_ms={} sample_ms={} points={} iset_ma={} fit_a_mv={} fit_b_uv={} fit_points={} fit_max_resid_mv={} fit_mean_resid_mv={} fit_applied={}\r\n",
+        "# nitride-nano run={} mode={} profile={} flags={} samples={} verified={} duration_ms={} start_mv={} end_mv={} step_mv={} dwell_ms={} settle_ms={} ramp_mv_s={} preamble_ms={} sample_ms={} points={} iset_ma={} fit_a_mv={} fit_b_uv={} fit_points={} fit_max_resid_mv={} fit_mean_resid_mv={} fit_applied={}{}\r\n",
         h.run_seq,
         h.mode.label(),
         h.profile.label(),
@@ -207,7 +209,8 @@ async fn dump(sender: &mut Sender<'static, UsbDriver>) {
         h.fit_points,
         h.fit_max_resid_mv,
         h.fit_mean_resid_mv,
-        h.fit_applied
+        h.fit_applied,
+        cc_note
     );
     if !write_line(sender, s.as_bytes()).await {
         set_dump_state(DumpState::Failed);
@@ -215,10 +218,12 @@ async fn dump(sender: &mut Sender<'static, UsbDriver>) {
     }
 
     s.clear();
-    let _ = write!(
-        s,
+    let cols: &str = if cc {
+        "t_ms,seq,point,iset_ma,vout_ina_mv,vout_adc_mv,iout_ina_ma,iout_adc_ma,vin_mv,iin_ma,pin_mw,pout_mw,cc_code,cc_trim,die_temp_c,flags\r\n"
+    } else {
         "t_ms,seq,point,vset_mv,vout_ina_mv,vout_adc_mv,iout_ina_ma,iout_adc_ma,vin_mv,iin_ma,pin_mw,pout_mw,cv_code,trim_lsb,die_temp_c,flags\r\n"
-    );
+    };
+    let _ = write!(s, "{cols}");
     if !write_line(sender, s.as_bytes()).await {
         set_dump_state(DumpState::Failed);
         return;

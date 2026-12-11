@@ -52,6 +52,10 @@ pub const HF_TRUNCATED: u8 = 1 << 0;
 pub const HF_ABORTED: u8 = 1 << 1;
 pub const HF_FIT_STORED: u8 = 1 << 2;
 pub const HF_FIT_APPLIED: u8 = 1 << 3;
+/// This run is a CC staircase: `start_mv`/`end_mv`/`step_mv` are mA and each
+/// record's `vset_mv`/`cv_code`/`trim_lsb` are the current setpoint / CC DAC
+/// code / CC servo trim.
+pub const HF_CC_SWEEP: u8 = 1 << 4;
 
 // Record flags.
 pub const F_INA_OK: u16 = 1 << 0;
@@ -68,6 +72,11 @@ pub const F_DOWN: u16 = 1 << 6;
 pub const F_POINT_VALID: u16 = 1 << 7;
 pub const F_RAMP: u16 = 1 << 8;
 pub const F_PREAMBLE: u16 = 1 << 9;
+/// This record belongs to a CC staircase: `vset_mv` is the current setpoint in
+/// mA, `cv_code` is the CC DAC code, and `trim_lsb` is the CC servo trim.
+pub const F_CC_SWEEP: u16 = 1 << 10;
+/// The CC record was taken in the ×10 (`HighGain`) range.
+pub const F_CC_HIGH_GAIN: u16 = 1 << 11;
 
 /// Which physical bank a run lives in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

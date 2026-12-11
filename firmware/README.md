@@ -467,21 +467,38 @@ tuned from a bench efficiency sweep.
 ## CFG menu & output V sweep
 
 `CFG` (reached with BTN3 from the `PD` screen) is a fullscreen, scrollable list:
-`EEPROM WRITE`, `OUTPUT V SWEEP`. The `PD CONTRACT` screen is deliberately not an
-entry here — it already has its own stop in the BTN3 screen cycle. Turn the
-encoder to move the highlight, press the encoder (or BTN1) to activate, BTN3 to
-go back. The list scrolls with a right-edge scrollbar once more entries are
-added.
+`EEPROM WRITE`, `CAL STAIRCASE`, `CAL RAMP`, `PERF STAIRCASE`, `PERF RAMP`,
+`CC SWEEP 5.5-10A`, `NVS DUMP`, `CAL CLEAR`. The `PD CONTRACT` screen is
+deliberately not an entry here — it already has its own stop in the BTN3 screen
+cycle. Turn the encoder to move the highlight, press the encoder (or BTN1) to
+activate, BTN3 to go back. The list scrolls with a right-edge scrollbar.
 
-`OUTPUT V SWEEP` returns to the main screen and waits for an encoder-button
-press, then sweeps the output setpoint through 32 points from 10 V to 56 V at
-2 s per point (≈64 s) in CV mode. The bottom line shows `>SWEEP` plus the
-confirm prompt, the point/percent progress, or `DONE`, replacing the usual
-`MAIN` tag and the `NO PD`/`Iin` field for the whole run. Any button press
-aborts and parks the output, and the sweep also parks itself on completion or a
-latched fault. Auto-tracking PD holds its rail for the duration of the sweep.
-Range, point count and dwell live in [`src/board.rs`](src/board.rs)
-(`SWEEP_*`); the map reaches all 32 points, including the final 56 V one.
+The `CAL`/`PERF` entries run the CV 5–56 V staircase/ramp with the CV servo
+frozen (`CAL`) or enabled (`PERF`); the procedure and CSV join live in
+[BENCH.md §8](BENCH.md#8-cv-accuracy-map-calibration--metrology-servo).
+
+### CC calibration sweep (5.5 A → 10 A)
+
+`CC SWEEP 5.5-10A` returns to Main, waits for the encoder-button confirmation,
+then forces CC and steps `i_set` through **46 points: 5.5, 5.6, … 10.0 A**
+(0.1 A steps). The CC servo is frozen for the run, so each log line carries the
+raw map code and the authoritative U12 current:
+
+```text
+run cc: point 10/46 iset=6400 mA iout_ina=6350 mA err=50 mA ismon=7920 mA vout_ina=5005 mV ... cc_code=392 cc_trim=0 cc_active=1 range=LowGain
+```
+
+Per point: 0.5 s settle + 1.0 s measurement; the first point waits 2.5 s for the
+output ramp and load switch. Total ≈71 s. The run uses the **V-SET active when
+it is armed** as the voltage ceiling, so set V-SET above the electronic load's
+CV point before starting (the load holds the voltage, the supply limits
+current). Put the electronic load in **CV or CR, not CC** — if the load itself
+limits at 8 A, the supply sits in CV and no sweep point above 8 A is valid.
+Every `run cc:` line must show `cc_active=1`; if it shows 0, the load is the
+limiter, not the supply. The run is saved to NVS (profile `CC STAIR`), so
+`CFG → NVS DUMP` streams a CSV with `iset_ma` / `cc_code` / `cc_trim` columns;
+its `#` header carries `cc_sweep=1 cc_units=ma`. `RUN_CC_*` constants are in
+[`src/board.rs`](src/board.rs).
 
 ### Sweep efficiency diagnostics
 
@@ -538,6 +555,32 @@ Expected end state: ±20 mV at 20 V across temperature (one DAC LSB is 28.8 mV;
 finer than that would need dithering, which is deliberately out of scope).
 The boot banner prints which map is in force and the whole cal/servo
 configuration.
+
+## CC accuracy: static offset + metrology servo
+
+The CC path has the same two-stage structure as CV:
+
+1. **Static map + loop offset** (`CcDac`, `CC_CURRENT_OFFSET_MA_1X/_10X`). The
+   offset cancels the LT8390A EA2 input offset (3650 mA at ×1, 365 mA at ×10).
+   The remaining error is part spread, DAC INL and temperature drift.
+2. **CC metrology servo** (`CC_SERVO_*`, in `control::supply`). While the
+   hardware is actually current-limiting (`cc_active`), it waits for two quiet
+   U12 current samples and applies one model-based code step
+   (`Δtrim = err / nA-per-LSB`), with at most three steps per acquisition and a
+   ±4-code / 1 s tracking mode. It is frozen in CV, during sweeps, during
+   startup, when U12 is missing, and whenever the output is not deeply sagging
+   with a substantial current. Authority is ±160 codes (≈5.5 A at ×1 / 0.55 A
+   at ×10).
+
+The servo regulates the **actual U12 current** to the effective I-LIM limit,
+so the INA-based main readout is the number it controls. The ISMON ADC path
+(the BTN3 debug display) is a separate scale/zero calibration
+(`ISENSE_ZERO_MV` / `CcRange::mv_per_a`); it is logged alongside U12 in the CC
+sweep but does not affect the servo.
+
+`supply[ctl]` now carries `cc_trim=` and `cc_servo=`; the servo logs
+`cc servo: acquire/settled/track/...` lines. If it reports `TRIM CLAMPED`, the
+static CC map is too far off — run `CC SWEEP 5.5-10A` and re-fit the offset.
 
 ## Bring-up
 

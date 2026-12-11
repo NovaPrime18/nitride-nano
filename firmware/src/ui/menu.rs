@@ -443,6 +443,23 @@ fn cfg_activate(app: &mut AppState) {
             app.sweep.run_seq = 0;
             app.ui.screen = MenuScreen::Main;
         }
+        CfgItem::CcSweep => {
+            // CC calibration staircase: 5.5 A → 10.0 A in 0.1 A steps. The
+            // controller forces CC, freezes the CC servo, and logs each point's
+            // raw CC code and U12 current for the initial map fit.
+            app.sweep.action = SweepAction::Run;
+            app.sweep.mode = RunMode::Cal;
+            app.sweep.profile = RunProfile::CcStaircase;
+            app.sweep.phase = SweepPhase::Armed;
+            app.sweep.point = 0;
+            app.sweep.points = 0;
+            app.sweep.progress = 0;
+            app.sweep.samples = 0;
+            app.sweep.start_request = false;
+            app.sweep.outcome = SweepOutcome::None;
+            app.sweep.run_seq = 0;
+            app.ui.screen = MenuScreen::Main;
+        }
         CfgItem::NvsDump => {
             app.sweep.action = SweepAction::Dump;
             app.sweep.phase = SweepPhase::Armed;

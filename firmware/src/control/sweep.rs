@@ -45,7 +45,11 @@ use embassy_time::{Duration, Instant};
 
 use crate::board;
 use crate::cal::{self, Fit, FitError};
-use crate::nvs::{self, Record, RunHeader, F_CC_ACTIVE, F_DOWN, F_INA_OK, F_PERF, F_POINT_VALID, F_PREAMBLE, F_RAMP, F_SAGGING, F_SERVO_ACQUIRE, F_SERVO_IDLE, F_SERVO_TRACK};
+use crate::control::dac_cc::CcDac;
+use crate::nvs::{
+    self, Record, RunHeader, F_CC_ACTIVE, F_CC_HIGH_GAIN, F_CC_SWEEP, F_DOWN, F_INA_OK, F_PERF,
+    F_POINT_VALID, F_PREAMBLE, F_RAMP, F_SAGGING, F_SERVO_ACQUIRE, F_SERVO_IDLE, F_SERVO_TRACK,
+};
 use crate::state::{
     AppState, CvServoState, Fault, RunMode, RunProfile, SweepOutcome, SweepPhase, SupplyMode,
 };
@@ -66,6 +70,8 @@ enum Phase {
     /// 5 V step applied; hold + log the step response.
     Preamble,
     Staircase,
+    /// CC calibration staircase (5.5 A → 10.0 A); serial log only.
+    CcStaircase,
     RampUp,
     RampDown,
     Finished,
@@ -100,6 +106,15 @@ pub struct SweepController {
     outcome: SweepOutcome,
     run_seq: u32,
     last_live_log: Instant,
+    /// CC sweep: user setpoints restored when the run ends.
+    cc_saved_i_set_ma: u32,
+    cc_saved_v_set_mv: u32,
+    /// V-SET ceiling used for the CC sweep (saved when it starts).
+    cc_vset_mv: u32,
+    /// One measurement per CC point, at `measure_at`.
+    cc_logged: bool,
+    /// First CC point waits for the output sequencer's ramp/switch-on.
+    cc_first: bool,
 }
 
 impl SweepController {
@@ -135,6 +150,11 @@ impl SweepController {
             outcome: SweepOutcome::None,
             run_seq: 0,
             last_live_log: Instant::now(),
+            cc_saved_i_set_ma: 0,
+            cc_saved_v_set_mv: 0,
+            cc_vset_mv: 0,
+            cc_logged: false,
+            cc_first: false,
         }
     }
 
@@ -182,25 +202,52 @@ impl SweepController {
         match self.phase {
             Phase::Idle | Phase::Finished => {}
             Phase::Parking => {
-                // Let the output discharge before the 0 -> 5 V preamble step.
-                app.supply.v_set_mv = board::RUN_START_MV;
-                if now >= self.next_step {
-                    self.start = now;
-                    self.header.start_uptime_ms = now.as_millis() as u32;
-                    self.last_sample_seq = app.telemetry.out_ina.sample_seq;
-                    self.last_sample_at = now;
-                    self.last_live_log = now;
-                    self.phase = Phase::Preamble;
-                    self.measure_at = now;
-                    self.next_step = now + Duration::from_millis(board::RUN_PREAMBLE_MS);
-                    app.supply.mode = SupplyMode::Cv;
+                if self.profile == RunProfile::CcStaircase {
+                    // CC sweep: hold the user's V-SET as the voltage ceiling,
+                    // start at the first current point, and force CC.
+                    app.supply.v_set_mv = self.cc_vset_mv;
+                    app.supply.i_set_ma = board::RUN_CC_START_MA;
+                    app.supply.mode = SupplyMode::Cc;
+                    if now >= self.next_step {
+                        self.start = now;
+                        self.header.start_uptime_ms = now.as_millis() as u32;
+                        self.last_live_log = now;
+                        self.phase = Phase::CcStaircase;
+                        self.point = 0;
+                        self.cc_logged = false;
+                        self.cc_first = true;
+                        app.supply.enabled = true;
+                        app.sweep.v_now_mv = self.cc_vset_mv;
+                        self.begin_cc_point(app, now);
+                        ulog::info!(
+                            "run: CC sweep start: {}..{} mA in {} mA steps at vset={} mV",
+                            board::RUN_CC_START_MA,
+                            board::RUN_CC_END_MA,
+                            board::RUN_CC_STEP_MA,
+                            self.cc_vset_mv
+                        );
+                    }
+                } else {
+                    // Let the output discharge before the 0 -> 5 V preamble step.
                     app.supply.v_set_mv = board::RUN_START_MV;
-                    app.supply.enabled = true;
-                    app.sweep.v_now_mv = board::RUN_START_MV;
-                    ulog::info!(
-                        "run: preamble: 5 V step, {} ms hold (the DMM time marker)",
-                        board::RUN_PREAMBLE_MS
-                    );
+                    if now >= self.next_step {
+                        self.start = now;
+                        self.header.start_uptime_ms = now.as_millis() as u32;
+                        self.last_sample_seq = app.telemetry.out_ina.sample_seq;
+                        self.last_sample_at = now;
+                        self.last_live_log = now;
+                        self.phase = Phase::Preamble;
+                        self.measure_at = now;
+                        self.next_step = now + Duration::from_millis(board::RUN_PREAMBLE_MS);
+                        app.supply.mode = SupplyMode::Cv;
+                        app.supply.v_set_mv = board::RUN_START_MV;
+                        app.supply.enabled = true;
+                        app.sweep.v_now_mv = board::RUN_START_MV;
+                        ulog::info!(
+                            "run: preamble: 5 V step, {} ms hold (the DMM time marker)",
+                            board::RUN_PREAMBLE_MS
+                        );
+                    }
                 }
             }
             Phase::Preamble => {
@@ -224,6 +271,9 @@ impl SweepController {
                                 board::RUN_END_MV / 1000
                             );
                         }
+                        // The CC profile goes straight from Parking to its own
+                        // phase and never enters Preamble.
+                        RunProfile::CcStaircase => {}
                     }
                 }
             }
@@ -237,6 +287,19 @@ impl SweepController {
                     } else {
                         self.point += 1;
                         self.begin_point(app, now);
+                    }
+                }
+            }
+            Phase::CcStaircase => {
+                if now >= self.measure_at && !self.cc_logged {
+                    self.log_cc_point(app, now);
+                }
+                if now >= self.next_step {
+                    if self.point + 1 >= board::RUN_CC_POINTS {
+                        self.finish(app, SweepOutcome::Complete, now);
+                    } else {
+                        self.point += 1;
+                        self.begin_cc_point(app, now);
                     }
                 }
             }
@@ -340,25 +403,63 @@ impl SweepController {
         self.last_live_log = now;
         self.next_step = now + Duration::from_millis(board::RUN_PARK_MS);
 
+        let cc = self.profile == RunProfile::CcStaircase;
+        if cc {
+            // Cover the full 2 s rev3 disable sequence if the output was on.
+            self.next_step = now + Duration::from_millis(board::RUN_CC_PARK_MS);
+        }
+        self.cc_saved_i_set_ma = app.supply.i_set_ma;
+        self.cc_saved_v_set_mv = app.supply.v_set_mv;
+        self.cc_vset_mv = app.supply.v_set_mv.max(board::RUN_CC_MIN_VSET_MV);
+        self.cc_logged = false;
+        self.cc_first = cc;
+
         self.header = RunHeader {
             mode: self.mode,
             profile: self.profile,
-            start_mv: board::RUN_START_MV as u16,
-            end_mv: board::RUN_END_MV as u16,
-            step_mv: board::RUN_STEP_MV as u16,
-            dwell_ms: board::RUN_DWELL_MS as u16,
-            settle_ms: board::RUN_SETTLE_MS as u16,
+            start_mv: if cc {
+                board::RUN_CC_START_MA as u16
+            } else {
+                board::RUN_START_MV as u16
+            },
+            end_mv: if cc {
+                board::RUN_CC_END_MA as u16
+            } else {
+                board::RUN_END_MV as u16
+            },
+            step_mv: if cc {
+                board::RUN_CC_STEP_MA as u16
+            } else {
+                board::RUN_STEP_MV as u16
+            },
+            dwell_ms: if cc {
+                board::RUN_CC_DWELL_MS as u16
+            } else {
+                board::RUN_DWELL_MS as u16
+            },
+            settle_ms: if cc {
+                board::RUN_CC_SETTLE_MS as u16
+            } else {
+                board::RUN_SETTLE_MS as u16
+            },
             ramp_mv_s: board::RUN_RAMP_MV_PER_S as u16,
             preamble_ms: board::RUN_PREAMBLE_MS as u16,
             sample_ms: board::RUN_SAMPLE_MS as u16,
-            points: if self.profile == RunProfile::Staircase {
-                STAIR_STEPS
-            } else {
-                0
+            points: match self.profile {
+                RunProfile::Staircase => STAIR_STEPS,
+                RunProfile::CcStaircase => board::RUN_CC_POINTS,
+                RunProfile::Ramp => 0,
             },
-            i_set_ma: app.supply.i_set_ma.min(u16::MAX as u32) as u16,
+            i_set_ma: if cc {
+                board::RUN_CC_START_MA as u16
+            } else {
+                app.supply.i_set_ma.min(u16::MAX as u32) as u16
+            },
             ..RunHeader::default()
         };
+        if cc {
+            self.header.flags |= nvs::HF_CC_SWEEP;
+        }
 
         app.sweep.action = crate::state::SweepAction::Run;
         app.sweep.phase = SweepPhase::Running;
@@ -370,24 +471,51 @@ impl SweepController {
         app.sweep.v_now_mv = 0;
         app.sweep.direction_up = true;
         app.sweep.run_seq = 0;
-        app.supply.mode = SupplyMode::Cv;
+        // A run owns the mode; a forced-CV left over from BTN1 must not leak
+        // through the sweep or into the next enable.
+        app.supply.cv_force = false;
+        app.supply.mode = if cc { SupplyMode::Cc } else { SupplyMode::Cv };
         app.supply.enabled = false;
-        app.supply.v_set_mv = board::RUN_START_MV;
+        app.supply.v_set_mv = if cc {
+            self.cc_vset_mv
+        } else {
+            board::RUN_START_MV
+        };
+        app.supply.i_set_ma = if cc {
+            board::RUN_CC_START_MA
+        } else {
+            self.cc_saved_i_set_ma
+        };
 
-        ulog::info!(
-            "run start: mode={} profile={} {}..{} mV ({} mV steps), dwell={} ms, settle={} ms, ramp={} mV/s, preamble={} ms, park={} ms, iset={} mA",
-            self.mode.label(),
-            self.profile.label(),
-            board::RUN_START_MV,
-            board::RUN_END_MV,
-            board::RUN_STEP_MV,
-            board::RUN_DWELL_MS,
-            board::RUN_SETTLE_MS,
-            board::RUN_RAMP_MV_PER_S,
-            board::RUN_PREAMBLE_MS,
-            board::RUN_PARK_MS,
-            app.supply.i_set_ma
-        );
+        if cc {
+            ulog::info!(
+                "run start: mode={} profile={} {}..{} mA ({} mA steps), dwell={} ms, settle={} ms, vset={} mV, park={} ms",
+                self.mode.label(),
+                self.profile.label(),
+                board::RUN_CC_START_MA,
+                board::RUN_CC_END_MA,
+                board::RUN_CC_STEP_MA,
+                board::RUN_CC_DWELL_MS,
+                board::RUN_CC_SETTLE_MS,
+                self.cc_vset_mv,
+                board::RUN_PARK_MS
+            );
+        } else {
+            ulog::info!(
+                "run start: mode={} profile={} {}..{} mV ({} mV steps), dwell={} ms, settle={} ms, ramp={} mV/s, preamble={} ms, park={} ms, iset={} mA",
+                self.mode.label(),
+                self.profile.label(),
+                board::RUN_START_MV,
+                board::RUN_END_MV,
+                board::RUN_STEP_MV,
+                board::RUN_DWELL_MS,
+                board::RUN_SETTLE_MS,
+                board::RUN_RAMP_MV_PER_S,
+                board::RUN_PREAMBLE_MS,
+                board::RUN_PARK_MS,
+                app.supply.i_set_ma
+            );
+        }
     }
 
     /// Command one staircase point and arm its settle/measure windows.
@@ -409,6 +537,69 @@ impl SweepController {
             v,
             if self.ascending { "up" } else { "down" }
         );
+    }
+
+    /// Command the next CC calibration point and arm its settle/measure window.
+    fn begin_cc_point(&mut self, app: &mut AppState, now: Instant) {
+        let i = board::RUN_CC_START_MA + self.point as u32 * board::RUN_CC_STEP_MA;
+        app.supply.i_set_ma = i;
+        app.supply.mode = SupplyMode::Cc;
+        app.sweep.point = self.point;
+        app.sweep.points = board::RUN_CC_POINTS;
+        app.sweep.progress = (self.point as u32 * 100 / (board::RUN_CC_POINTS as u32 - 1)) as u8;
+        app.sweep.direction_up = true;
+        app.sweep.v_now_mv = self.cc_vset_mv;
+        let settle_ms = if self.cc_first {
+            board::RUN_CC_START_DELAY_MS
+        } else {
+            board::RUN_CC_SETTLE_MS
+        };
+        self.cc_first = false;
+        self.measure_at = now + Duration::from_millis(settle_ms);
+        self.next_step = self.measure_at + Duration::from_millis(board::RUN_CC_MEASURE_MS);
+        self.cc_logged = false;
+        ulog::info!(
+            "run cc: point {}/{} iset={} mA (vset={} mV, range {:?})",
+            self.point + 1,
+            board::RUN_CC_POINTS,
+            i,
+            self.cc_vset_mv,
+            app.supply.cc_range
+        );
+    }
+
+    /// One calibration sample per CC point: the raw CC code, the setpoint, and
+    /// both current paths. This is the input to the initial map fit; the CC
+    /// servo is frozen for the whole run.
+    fn log_cc_point(&mut self, app: &mut AppState, now: Instant) {
+        let oi = app.telemetry.out_ina;
+        let iset = app.supply.i_set_ma;
+        let actual = oi.current_ma.unsigned_abs();
+        let ismon = app.telemetry.iout_ma;
+        let err = iset as i64 - actual as i64;
+        let cc_est = CcDac::estimated_current_ma(app.supply.dac_cc_code, app.supply.cc_range);
+        ulog::info!(
+            "run cc: point {}/{} iset={} mA iout_ina={} mA err={} mA ismon={} mA cc_est={} mA vout_ina={} mV vout_adc={} mV cc_code={} cc_trim={} cc_active={} range={:?}",
+            self.point + 1,
+            board::RUN_CC_POINTS,
+            iset,
+            actual,
+            err,
+            ismon,
+            cc_est,
+            oi.bus_mv,
+            app.telemetry.vout_mv,
+            app.supply.dac_cc_code,
+            app.supply.cc_trim_lsb,
+            app.supply.cc_active,
+            app.supply.cc_range
+        );
+        // One NVS record per point. `sample` is the same builder the voltage
+        // runs use; its CcStaircase branch stores iset in `vset_mv`, the CC
+        // DAC code in `cv_code`, and the CC trim in `trim_lsb`.
+        self.sample(app, now);
+        self.cc_logged = true;
+        app.sweep.samples = self.count.min(u16::MAX as usize) as u16;
     }
 
     /// Append at most one record. Gated on a fresh U12 sample, with a 200 ms
@@ -435,7 +626,15 @@ impl SweepController {
             return;
         }
 
+        let cc = self.profile == RunProfile::CcStaircase;
         let vset = app.supply.v_set_mv;
+        let vset_field = if cc {
+            // For a CC run the CSV's `vset_mv` field carries the current
+            // setpoint in mA, so the dump needs no external point maths.
+            app.supply.i_set_ma
+        } else {
+            vset
+        };
         let vout_ina = oi.bus_mv.min(u16::MAX as u32) as u16;
         let vout_adc = app.telemetry.vout_mv.min(u16::MAX as u32) as u16;
         let sagging = vset > 0
@@ -452,11 +651,23 @@ impl SweepController {
         if sagging {
             flags |= F_SAGGING;
         }
-        flags |= match app.supply.cv_servo {
-            CvServoState::Idle => F_SERVO_IDLE,
-            CvServoState::Acquire => F_SERVO_ACQUIRE,
-            CvServoState::Track => F_SERVO_TRACK,
-        };
+        if cc {
+            flags |= F_CC_SWEEP;
+            if app.supply.cc_range == board::CcRange::HighGain {
+                flags |= F_CC_HIGH_GAIN;
+            }
+            flags |= match app.supply.cc_servo {
+                crate::state::CcServoState::Idle => F_SERVO_IDLE,
+                crate::state::CcServoState::Acquire => F_SERVO_ACQUIRE,
+                crate::state::CcServoState::Track => F_SERVO_TRACK,
+            };
+        } else {
+            flags |= match app.supply.cv_servo {
+                CvServoState::Idle => F_SERVO_IDLE,
+                CvServoState::Acquire => F_SERVO_ACQUIRE,
+                CvServoState::Track => F_SERVO_TRACK,
+            };
+        }
         if self.mode == RunMode::Perf {
             flags |= F_PERF;
         }
@@ -479,18 +690,26 @@ impl SweepController {
         {
             flags |= F_POINT_VALID;
         }
+        if cc
+            && self.phase == Phase::CcStaircase
+            && now >= self.measure_at
+            && oi.ok
+            && app.supply.cc_active
+            && oi.bus_mv > 100
+        {
+            flags |= F_POINT_VALID;
+        }
 
-        let point = if self.profile == RunProfile::Staircase {
-            self.point
-        } else {
-            0
+        let point = match self.profile {
+            RunProfile::Staircase | RunProfile::CcStaircase => self.point,
+            RunProfile::Ramp => 0,
         };
         let rec = Record {
             seq: self.seq,
             t_20ms: (now.duration_since(self.start).as_millis() / 20)
                 .min(u16::MAX as u64) as u16,
             point,
-            vset_mv: vset.min(u16::MAX as u32) as u16,
+            vset_mv: vset_field.min(u16::MAX as u32) as u16,
             vout_ina_mv: vout_ina,
             vout_adc_mv: vout_adc,
             iout_ina_ma: oi.current_ma.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
@@ -499,8 +718,17 @@ impl SweepController {
             iin_ma: app.telemetry.iin_ma.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
             pin_10mw: (app.telemetry.pin_mw.max(0) / 10).min(u16::MAX as i32) as u16,
             pout_10mw: (app.telemetry.display_pout_mw() / 10).min(u16::MAX as u32) as u16,
-            cv_code: app.supply.dac_cv_code,
-            trim_lsb: app.supply.cv_trim_lsb.clamp(i8::MIN as i16, i8::MAX as i16) as i8,
+            cv_code: if cc {
+                app.supply.dac_cc_code
+            } else {
+                app.supply.dac_cv_code
+            },
+            trim_lsb: if cc {
+                app.supply.cc_trim_lsb
+            } else {
+                app.supply.cv_trim_lsb
+            }
+            .clamp(i8::MIN as i16, i8::MAX as i16) as i8,
             die_temp_c: oi.die_temp_c.clamp(i8::MIN as i32, i8::MAX as i32) as i8,
             flags,
         };
@@ -515,6 +743,7 @@ impl SweepController {
         if !self.active {
             return;
         }
+        let cc = self.profile == RunProfile::CcStaircase;
         self.header.duration_ms = now.duration_since(self.start).as_millis() as u32;
         self.header.samples = self.count.min(u16::MAX as usize) as u16;
         if self.truncated {
@@ -559,6 +788,13 @@ impl SweepController {
         self.save_pending = self.count > 0;
 
         app.supply.enabled = false;
+        if cc {
+            // No NVS record for the CC sweep; put the user's setpoints back and
+            // return to automatic CV/CC tracking.
+            app.supply.i_set_ma = self.cc_saved_i_set_ma;
+            app.supply.v_set_mv = self.cc_saved_v_set_mv;
+            app.supply.mode = SupplyMode::Cv;
+        }
         app.sweep.outcome = outcome;
         app.sweep.samples = self.count.min(u16::MAX as usize) as u16;
         app.sweep.progress = if outcome == SweepOutcome::Complete {
