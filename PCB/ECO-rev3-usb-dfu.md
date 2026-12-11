@@ -234,11 +234,13 @@ The ROM loader is now entered by hardware, so all of this is dead code:
 
 ### 6.4 Not required
 
-No new crates are needed. The ROM USB DFU runs before the application; the
-application itself needs no USB code. If a USB CDC console is wanted later, add
-`embassy-usb` and `Driver::new(p.USB, Irqs, p.PA12, p.PA11, ...)` — both pin
-traits exist (`DpPin, USB, PA12`, `DmPin, USB, PA11`), and the interrupt is
-`USB_LP`.
+The ROM USB DFU runs before the application, so flashing needs no application
+code. A **CDC-ACM log console** is now implemented on these pins at runtime
+(`firmware/src/usb.rs`, `embassy-usb` + `Driver::new(p.USB, Irqs, p.PA12,
+p.PA11)`; both pin traits exist — `DpPin, USB, PA12`, `DmPin, USB, PA11` — and
+the interrupt is `USB_LP`). It is spawned **only after the rev3 board detect**,
+because on rev2 PA11 is the converter-disable line and claiming it as `USB_DM`
+would drive `EN/UVLO` with USB traffic.
 
 ### 6.5 Keep
 

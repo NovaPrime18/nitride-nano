@@ -187,6 +187,7 @@
         {
           "td_allow_use_two_tracks": true,
           "td_curve_segcount": 0,
+          "td_enabled": false,
           "td_height_ratio": 1.0,
           "td_length_ratio": 0.5,
           "td_maxheight": 2.0,
@@ -198,6 +199,7 @@
         {
           "td_allow_use_two_tracks": true,
           "td_curve_segcount": 0,
+          "td_enabled": false,
           "td_height_ratio": 1.0,
           "td_length_ratio": 0.5,
           "td_maxheight": 2.0,
@@ -209,6 +211,7 @@
         {
           "td_allow_use_two_tracks": true,
           "td_curve_segcount": 0,
+          "td_enabled": false,
           "td_height_ratio": 1.0,
           "td_length_ratio": 0.5,
           "td_maxheight": 2.0,
@@ -514,6 +517,7 @@
       "pin_to_pin": "warning",
       "power_pin_not_driven": "error",
       "same_local_global_label": "warning",
+      "same_local_global_power": "warning",
       "similar_label_and_power": "warning",
       "similar_labels": "warning",
       "similar_power": "warning",
@@ -587,7 +591,7 @@
       "Net-(U1-VIN)": "rgb(102, 18, 255)",
       "VPP": "rgb(134, 70, 255)"
     },
-    "netclass_assignments": null,
+    "netclass_assignments": {},
     "netclass_patterns": []
   },
   "pcbnew": {
@@ -755,7 +759,7 @@
         "uuid": "aaad0350-e7db-44d5-b7ef-99e6416f6948"
       }
     ],
-    "used_designators": "F2,U7,U12,U14,Q5,Q7,Q12,SW2-3,P1,C1,C3,C14-15,C26-27,C50,C71-74,C77,C85,C89,C94-106,D4,D11,D25-31,TP32-36,R2,R16,R21-22,R33,R37,R48-49,R57-58,R75-76,R81,R83,R96,R98,R101-103,JP4-5,JP15-16,#PWR3,#PWR5,#PWR28,#PWR37-39,#PWR63,#PWR68-70,#PWR93-94,#PWR97,#PWR101,#PWR119,#PWR146-156,#PWR168-169,#PWR171,#PWR181,#PWR183,#PWR186,#PWR188-190",
+    "used_designators": "#PWR3,#PWR5,#PWR28,#PWR37-39,#PWR63,#PWR68-70,#PWR93-94,#PWR97,#PWR101,#PWR119,#PWR146-156,#PWR168-169,#PWR171,#PWR181,#PWR183,#PWR186,#PWR188-190,C1,C3,C14-15,C26-27,C50,C71-74,C77,C85,C89,C94-106,D4,D11,D25-31,F2,JP4-5,JP15-16,P1,Q5,Q7,Q12,R2,R16,R21-22,R33,R37,R48-49,R57-58,R75-76,R81,R83,R96,R98,R101-103,SW2-3,TP32-36,U7,U12,U14",
     "variants": []
   },
   "sheets": [
