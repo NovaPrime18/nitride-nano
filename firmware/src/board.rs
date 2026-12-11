@@ -316,7 +316,58 @@ pub const DEEP_BUCK_WARN_RATIO_PCT: u32 = 300;
 /// The hardware CC loop is the primary limit; this is a runaway backstop, so a
 /// generous margin is correct. 115 % still sits below the 20 A design cap for
 /// every limit below ~17 A and the absolute `IOUT_MAX_MA` check covers the top.
+///
+/// A normal CC crossover is *not* judged by this margin: automatic tracking
+/// switches to CC at [`CC_AUTO_ENTER_PCT`], and forced CV trips on that same
+/// demand condition at [`CV_FORCE_OCP_MS`]. This 115 % rule remains the second
+/// line of defence for a current spike without the associated voltage droop.
 pub const IOUT_TRIP_MARGIN_PCT: u32 = 115;
+
+// ---------------------------------------------------------------------------
+// Automatic CV ↔ CC tracking (normal bench-supply behaviour)
+// ---------------------------------------------------------------------------
+//
+// The LT8390A diode-ORs its voltage and current error amps, so it already
+// crosses from CV into CC by itself when the load asks for more than the
+// commanded current limit. These thresholds mirror that crossover into the
+// firmware's `SupplyMode` (and therefore the OLED badge and the over-current
+// policy), with hysteresis so a load sitting on the boundary cannot make the
+// mode chatter.
+//
+// Entry needs *both* a current at the limit and a real output droop: a load at
+// 99 % of I-LIM with the voltage still in regulation is CV, not CC.
+/// Current (percent of the active `i_limit`) that counts as "the load is
+/// asking for more than the setpoint" on the way into CC.
+pub const CC_AUTO_ENTER_PCT: u32 = 98;
+
+/// Current must fall below this percentage of `i_limit` before automatic CC is
+/// released (hysteresis against a load sitting exactly on the limit).
+pub const CC_AUTO_EXIT_PCT: u32 = 90;
+
+/// Output must sag below this percentage of V-SET before a current at the limit
+/// is treated as a genuine CC crossover rather than normal CV load regulation.
+pub const CC_AUTO_DROOP_PCT: u32 = 95;
+
+/// Output must recover above this percentage of V-SET to leave automatic CC
+/// when the current has already fallen (the voltage-side half of the exit
+/// condition).
+pub const CC_AUTO_RECOVER_PCT: u32 = 98;
+
+/// Debounce before entering automatic CC. The supply tick is 1 ms; this absorbs
+/// a load step/transient without making the badge visibly late.
+pub const CC_AUTO_ENTER_MS: u64 = 20;
+
+/// Debounce before leaving automatic CC. Longer than the entry because a load
+/// that is being backed off can momentarily dip under the release threshold.
+pub const CC_AUTO_EXIT_MS: u64 = 100;
+
+/// Debounce before BTN1's forced-CV mode latches `Fault::OverCurrent`.
+///
+/// Forced CV keeps the hardware current limit armed; a load still above I-LIM
+/// is declared over-current after this window instead of being allowed to sit
+/// in CC. 50 ms is well past a load-step transient but short enough that the
+/// FETs only see a brief current-limited interval.
+pub const CV_FORCE_OCP_MS: u64 = 50;
 
 // ---------------------------------------------------------------------------
 // Output-current sense-chain plausibility watchdog (rev3 safety net)
@@ -526,12 +577,14 @@ impl CcRange {
         (LT8390_CTRL_START_MV - LT8390_CTRL_OFFSET_MV) * 100 / self.shunt_mohm()
     }
 
-    /// Bench-measured low-end loop offset for this range, in mA: near the bottom
-    /// of the window the loop delivers this much *more* current than commanded.
+    /// Bench-measured loop offset for this range, in mA: the loop delivers this
+    /// much *more* current than the CTRL command asks for. It is a property of
+    /// the LT8390A's EA2 input offset, so it is present on both mux paths; the
+    /// ×10 front end attenuates it by the 10× effective shunt.
     ///
-    /// **Both are 0 pending a rev3 measurement.** The rev2 value (3650 mA) was
-    /// measured on the old high-side R18 sense node and does **not** transfer to
-    /// rev3's low-side, mux-routed node. Re-measure per range by setting two low
+    /// The values in [`CC_CURRENT_OFFSET_MA_1X`] / [`CC_CURRENT_OFFSET_MA_10X`]
+    /// come from the rev2 bench and were confirmed by the rev3/rev4 ×1 symptom
+    /// (a 6 A setpoint drawing ~10 A). Re-fit per board by setting two low
     /// setpoints and taking the intercept (`actual − setpoint`); see
     /// `analysis/CC_RANGE_1_TO_20A.md`.
     pub const fn offset_ma(self) -> u32 {
@@ -583,10 +636,23 @@ impl CcRange {
     }
 }
 
-/// rev3 per-range CC loop offsets, in mA. **Re-measure both on the rev3 bench**;
-/// the rev2 figure was 3650 mA on a different sense node.
-pub const CC_CURRENT_OFFSET_MA_1X: u32 = 0;
-pub const CC_CURRENT_OFFSET_MA_10X: u32 = 0;
+/// Per-range CC loop current offset, in mA: the current the LT8390A's EA2
+/// delivers *in addition to* what the CTRL pin asks for.
+///
+/// This is an input offset inside the chip, not a DAC or divider error. The rev2
+/// bench measured **3650 mA** on the ×1 path (2 mΩ), and a setpoint-vs-actual
+/// check on the rev3/rev4 ×1 path reproduced the same ~4 A excess — a 6 A
+/// setpoint drawing ~10 A, exactly the regression this constant fixes. The ×10
+/// path attenuates the same input offset by the 10× effective shunt, so its
+/// current offset is 3650/10 ≈ **365 mA**, not zero.
+///
+/// **Re-fit per board** if the error at a known load is not within a few percent:
+/// set two low setpoints in each range, read the drawn current from the output
+/// INA228 (or a DMM), and use the intercept `actual − setpoint`. Then re-check a
+/// mid-range point. These values are subtracted before the CTRL map, so a higher
+/// constant commands a lower CTRL voltage.
+pub const CC_CURRENT_OFFSET_MA_1X: u32 = 3_650;
+pub const CC_CURRENT_OFFSET_MA_10X: u32 = 365;
 
 /// CC setpoint at or below which [`CcRange::HighGain`] is selected.
 ///
@@ -625,7 +691,7 @@ pub const FORCE_CC_RANGE: Option<CcRange> = None;
 /// can deliberately lag what the setpoint wants — clamping the *setpoint* to the
 /// active range there would trap the knob inside the current range with no way
 /// out.
-pub const CC_SET_MIN_MA: u32 = CcRange::HighGain.set_min_ma(); // 350 mA
+pub const CC_SET_MIN_MA: u32 = CcRange::HighGain.set_min_ma(); // 465 mA with the 365 mA ×10 offset
 /// Upper end of the UI's settable span. Normally 20 A (the ×1 window); when
 /// [`FORCE_CC_RANGE`] pins the board to one range it follows that range instead,
 /// so the knob cannot be walked to a setpoint the CC DAC will silently clamp.
@@ -1061,6 +1127,11 @@ pub const OUTPUT_CONV_OFF_MS: u64 = 1_000;
 
 /// UI timing
 pub const DEBOUNCE_MS: u64 = 25;
+/// Hold BTN3 this long to toggle the analog debug display: `Vin` from the PA7
+/// divider and `Vout`/`Iout`/`Pout` from the PA0 divider and ISMON, instead of
+/// the INA228 monitors. The short press is deferred to release so the long
+/// gesture never also advances the screen.
+pub const BTN3_LONG_PRESS_MS: u64 = 1_000;
 /// Max gap between two encoder-button presses that counts as a double click.
 /// The single-click action (VSET mode on the Main screen) is deferred by this
 /// long so a double click can be recognised instead; it comfortably exceeds

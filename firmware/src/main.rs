@@ -923,8 +923,9 @@ async fn main(spawner: Spawner) {
     // The CC window is the part's, not the firmware's: report the settable range
     // next to what the chip can *sustain* and what it needs to cold-start. rev3
     // has two ranges, selected by the `High-Gain` mux, so print both. The *loop
-    // offsets* are 0 until they are re-measured on this board — the rev2 figure
-    // (3650 mA) was taken on a different sense node.
+    // offsets* are the LT8390A EA2 current offset (3650 mA at ×1, 365 mA at ×10);
+    // they are subtracted before the CTRL map, so the I-LIM number is the current
+    // actually drawn.
     for r in [board::CcRange::LowGain, board::CcRange::HighGain] {
         ulog::info!(
             "boot: cc range {:?}: R_eff={} mOhm, ISMON {} mV/A, settable {}..{} mA, sustain {}..{} mA, cold-start {} mA, offset {} mA, set {} mA -> code {} (ctrl {} mV), set {} mA -> code {} (ctrl {} mV)",

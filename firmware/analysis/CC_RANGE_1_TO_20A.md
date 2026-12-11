@@ -1,5 +1,9 @@
 # CC current-limit range: 2.5 A floor, and how to get 1–20 A
 
+> **2026-12-11 update:** the rev3/rev4 ×1 path reproduced the same loop offset.
+> `board::CC_CURRENT_OFFSET_MA_1X` is back to **3650 mA** (and `_10X` to **365 mA**,
+> the ×10-attenuated value). With both at 0, a 6 A ×1 setpoint drew ~10 A.
+
 Bench case (2026-09-27/28): 12 V output, load in CC, I-LIM stepped
 0.1/0.5/1/1.5/2 A. The load's own ammeter **agrees with the nitride-nano
 display**, and the output current floors at **2.5 A** and only moves ~0.7 A per

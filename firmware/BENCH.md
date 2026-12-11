@@ -126,6 +126,7 @@ input is self-explanatory.
 
 - [ ] Buttons navigate menu (Btn3); Btn1/Btn2 adjust setpoints
 - [ ] BTN3 walks the cycle `Main → V-SET → I-LIM → PD → CFG → Main`. On `V-SET` the tag reads `>V-SET`, the header shows `Fine`/`Coarse`, and a turn moves `SET` by 100 mV / 1 V; the encoder click flips Fine/Coarse, BTN2 toggles the output, BTN3 moves on to `I-LIM` and restores `Fine`
+- [ ] **BTN3 ADC debug source**: hold BTN3 for 1 s — the badge above `Pout` flips to `ADC`, and `Vin` plus `Vout`/`Iout`/`Pout` switch from the INA228s to the MCU paths (PA7/PA0 dividers and ISMON; `Iin` intentionally stays INA because there is no analog input-current channel). Release and hold again to return to `INA`/auto. A short BTN3 tap still advances the screen, but now acts on release. With live monitors the values should be close but not identical; with the load off, `Vin`/`Vout` should match the DMM within the divider tolerance
 - [ ] The encoder click on `Main` reaches the same field as VSET mode (`>V-SET` tag + `SET` readout, identical layout), and leaving `Main` with BTN3 clears it — the two routes are never active together
 - [ ] Encoder fine-adjusts; encoder push toggles enable
 - [ ] **Encoder push level** (`enc_mv`): the boot line prints the idle level (~3300 mV released) and every real movement of the line prints `input: encoder PB0 level A -> B mV (pressed=…)`, while `input: encoder click` confirms the gesture reached the UI. Read the three cases off the log:
@@ -152,7 +153,8 @@ input is self-explanatory.
 - [ ] **Ramp timeout**: with the input starved (or a scratch build with a short `OUTPUT_RAMP_TIMEOUT_MS`), confirm `OUTPUT FAIL` (LED 11) latches when `Vsense_REG_OUT` never reaches 90 % of the setpoint. The budget is **2 s of real ramp, timed from when the CV code finishes slewing** — the log prints `output: CV code settled after … ms - ramp budget starts now` at that instant, so a slow DAC walk is never mistaken for a slow converter.
 - [ ] **Start-up CC floor**: enable with Iset below the range's cold-start value (e.g. 1 A at ×1) and confirm the boot/log line `start-up CC floored at the 4500 mA cold-start value`. Without it the part never leaves `UP/PRE`.
 - [ ] Verify CV mode tracks setpoint within spec (open-loop — if there is a residual offset/gain error, check the R19/R20/R36 values and `board::CV_FB_*` against the assembled board)
-- [ ] Verify CC mode limits current
+- [ ] **Automatic CV↔CC tracking**: enable with no load → the badge reads `CV`. Raise the load above I-LIM → the badge reads `CC` and the current holds at I-LIM. Back the load off → the badge returns to `CV`. The `supply: automatic CV->CC crossover` / `automatic CC->CV recovery` lines record the threshold that fired.
+- [ ] **Forced-CV over-current (BTN1)**: with the load still above I-LIM, press BTN1. The badge stays `CV` and within ~50 ms `OVERCURRENT` (LED code 1) latches and the output parks — the hardware CC loop holds the current at I-LIM during the brief interval, so there is no uncontrolled current excursion. BTN2 clears the latch (first press) and the next enable returns to automatic tracking. With the load *below* I-LIM, BTN1 forces CV without a fault; a second press returns to automatic.
 - [ ] CFG (BTN3 from PD): fullscreen list scrolls; EncBtn/BTN1 activates, BTN3 backs out
 - [ ] CFG → Output V sweep: returns to Main asking `ENC TO START`; confirm runs 32 points 10→56 V at ~2 s/point and parks the output at `DONE`; any button aborts and parks
 - [ ] During a sweep the bottom line replaces `MAIN` and `NO PD`, and the Auto-tracking rail does not renegotiate
@@ -165,9 +167,9 @@ input is self-explanatory.
 - [ ] Boot log prints **both** ranges: `cc range LowGain: R_eff=2 mOhm, ISMON 20 mV/A, settable 2600..20000 mA …` and `cc range HighGain: R_eff=20 mOhm, ISMON 200 mV/A, settable 350..5000 mA …`
 - [ ] Disabled with Iset ≤ 5 A: PB6 is **high** and the I-LIM screen badge reads `x10`
 - [ ] Disabled with Iset > 5 A: PB6 is **low** and the badge reads `x1`
-- [ ] **Deferred range change:** with the output running at 10 A (×1), turn the I-LIM knob down to 2 A. PB6 must **not** move while running; the badge reads `x1*` and the log says `HIGH-GAIN range change deferred`. The output must keep regulating and the CC limit must clamp to the ×1 settable floor (2.6 A), not to 2 A.
+- [ ] **Deferred range change:** with the output running at 10 A (×1), turn the I-LIM knob down to 2 A. PB6 must **not** move while running; the badge reads `x1*` and the log says `HIGH-GAIN range change deferred`. The output must keep regulating and the CC limit must clamp to the ×1 settable floor (3.75 A with the 3650 mA loop offset), not to 2 A.
 - [ ] Disable and re-enable: PB6 now moves high during `Off`, the badge reads `x10`, and the 2 A limit is honoured
-- [ ] **Re-measure the loop offsets.** `CC_CURRENT_OFFSET_MA_1X` / `_10X` are both **0** and must be fitted per range: set two low setpoints (e.g. 0.6 A and 1.0 A at ×10), read the drawn current from the output INA228, and set the constant to the intercept `actual − setpoint`. Repeat at ×1. Then re-check a mid-range point.
+- [ ] **Verify/re-fit the loop offsets.** `CC_CURRENT_OFFSET_MA_1X` / `_10X` are fitted at **3650 mA** / **365 mA** (EA2 input offset; the ×10 path attenuates it). Set two low setpoints in each range, read the drawn current from the output INA228, and confirm the intercept `actual − setpoint`; adjust the constant if it differs. Then re-check a mid-range point — a 6 A ×1 setpoint must draw ~6 A, not ~10 A.
 - [ ] `ISENSE_ZERO_MV`: enable with no load in **each** range and confirm the `isense:` line's `zero` field still matches. The chip's 0.25 V ISMON offset is range-independent, but the mux's common-mode step can shift it slightly.
 - [ ] Cross-check the two current paths at a few loads: `filt_i` (ADC/ISMON, range-scaled) should track `iout_ina` (R96 shunt) within the ISMON spec
 

@@ -81,11 +81,15 @@ impl TelemetryFilter {
         }
         self.last_update = now;
 
+        let vin_mv = libm::roundf(self.vin) as u32;
         let vout_mv = libm::roundf(self.vout) as u32;
         let iout_ma = libm::roundf(self.iout) as u32;
 
         Telemetry {
-            vin_mv: libm::roundf(self.vin) as u32,
+            vin_mv,
+            // The caller overwrites `vin_mv` from U9 when it answered; this is
+            // the analog divider value, kept separately for the debug display.
+            vin_adc_mv: vin_mv,
             vout_mv,
             iout_ma,
             pout_mw: vout_mv.saturating_mul(iout_ma) / 1000,
@@ -195,6 +199,7 @@ impl AdcSense {
 
         Telemetry {
             vin_mv: vbus_mv,
+            vin_adc_mv: vbus_mv,
             vout_mv,
             iout_ma,
             pout_mw,

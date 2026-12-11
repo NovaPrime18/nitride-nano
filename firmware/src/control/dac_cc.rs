@@ -11,8 +11,9 @@
 //!
 //! * [`CcDac::ma_to_code`] turns a commanded output-current limit into a DAC
 //!   code, inverting the R48/R5/R4 network and the LT8390A CTRL transfer.
-//! * [`CcDac::current_ma_for_code`] / [`CcDac::ctrl_mv_for_code`] report what a
-//!   code *actually* produces, for the `supply:` diagnostics.
+//! * [`CcDac::current_ma_for_code`] / [`CcDac::ctrl_mv_for_code`] report the raw
+//!   code transfer, and [`CcDac::estimated_current_ma`] adds the board's loop
+//!   offset — the number the `supply:` diagnostics should show.
 //! * [`CcDac::setpoint_to_code`] is the entry point the UI path uses: it clamps
 //!   the user setpoint to the active range and subtracts
 //!   [`CcRange::offset_ma`], the bench-measured loop offset, so the
@@ -78,9 +79,11 @@ impl CcDac {
         }
     }
 
-    /// Current limit (`mA`) a DAC code actually produces, through the network and
-    /// the chip transfer. Below the 0.30 V CTRL latch-off the part stops
-    /// switching, so this reports 0 rather than a small-but-switching limit.
+    /// Current limit (`mA`) the DAC code alone asks for, through the network and
+    /// the chip transfer — **without** the board's CC loop offset. Below the
+    /// 0.30 V CTRL latch-off the part stops switching, so this reports 0 rather
+    /// than a small-but-switching limit. Use [`Self::estimated_current_ma`] for
+    /// the current the loop should actually deliver.
     ///
     /// The threshold is kept in µV so the result does not lose resolution to
     /// integer millivolt truncation (1 CTRL mV is 50 mA at ×1 and 5 mA at ×10).
@@ -100,6 +103,37 @@ impl CcDac {
         (thr_uv / range.shunt_mohm() as u64) as u32
     }
 
+    /// Current the loop should actually deliver for a DAC code, including the
+    /// board's [`CcRange::offset_ma`]. This is the number the `cc_est`
+    /// diagnostics and operator-facing log lines should show: for a 6 A ×1
+    /// setpoint the raw code estimate is ~2.3 A, but the chip's EA2 offset makes
+    /// the real limit ~6 A.
+    ///
+    /// A parked code (0) still means zero current and is not inflated by the
+    /// offset. The CTRL latch-off check is deliberately not applied to the raw
+    /// term: with the offset cancellation a 6 A ×1 command sits at ~296 mV
+    /// CTRL, just below the nominal 300 mV latch-off, yet the chip's own offset
+    /// keeps it switching at ~6 A. Applying the latch-off here would report 0
+    /// for exactly the operating point this diagnostic exists to explain.
+    pub fn estimated_current_ma(code: u16, range: CcRange) -> u32 {
+        if code == 0 {
+            return 0;
+        }
+        let vctrl = Self::ctrl_mv_for_code(code);
+        if vctrl < board::LT8390_CTRL_OFFSET_MV {
+            return 0;
+        }
+        let thr_uv = if vctrl <= board::LT8390_CTRL_LINEAR_TOP_MV {
+            (vctrl - board::LT8390_CTRL_OFFSET_MV) as u64 * 100
+        } else {
+            let t = board::LT8390_CTRL_LINEAR_MAX_SENSE_MV as u64 * 1_000
+                + (vctrl - board::LT8390_CTRL_LINEAR_TOP_MV) as u64 * 50;
+            t.min(board::LT8390_CTRL_MAX_SENSE_MV as u64 * 1_000)
+        };
+        let raw = (thr_uv / range.shunt_mohm() as u64) as u32;
+        raw.saturating_add(range.offset_ma())
+    }
+
     /// Clamp a requested limit into the range the firmware can safely command:
     /// `range.set_min_ma()` … `range.set_max_ma()`. The theoretical shunt floor
     /// (`range.min_ma()`) is not used directly because one DAC code is ~40 mA at
@@ -110,9 +144,9 @@ impl CcDac {
     }
 
     /// User setpoint (the current the user expects to be *drawn*) → the current
-    /// to actually command. The loop delivers [`CcRange::offset_ma`]
-    /// more than commanded near the low end, so the offset is removed here and
-    /// the I-LIM number is the real output current.
+    /// to actually command. The loop delivers [`CcRange::offset_ma`] more than
+    /// the CTRL command asks for, so the offset is removed here and the I-LIM
+    /// number is the real output current.
     fn commanded_ma(i_set_ma: u32, range: CcRange) -> u32 {
         i_set_ma.saturating_sub(range.offset_ma())
     }

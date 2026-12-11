@@ -7,12 +7,19 @@
 //! screen or arms the output-voltage sweep.
 //!
 //! Main-screen controls:
-//! - **BTN1** cycles the selected regulation mode (CV ↔ CC).
+//! - **BTN1** forces CV and arms the over-current trip (a load still above I-LIM
+//!   latches `OVERCURRENT`). Without it the supply follows the load
+//!   automatically, CV ↔ CC, so there is no manual CC selection.
 //! - **BTN2** enables/disables the converter; while a fault is latched the first
 //!   press clears the latch and keeps the output off, so recovery stays a
 //!   deliberate two-step action. The setpoint screens share that rule
 //!   ([`toggle_output`]).
-//! - **BTN3** moves on to the V-SET screen and clears VSET mode.
+//! - **BTN3** moves on to the V-SET screen and clears VSET mode. Holding it for
+//!   [`crate::board::BTN3_LONG_PRESS_MS`] instead toggles the analog debug
+//!   display (Vin and the output V/I/P) between the INA228 monitors and the MCU
+//!   ADC path; the output source badge reads `ADC` while it is forced. The short
+//!   press is deferred to release in [`crate::ui::input`] so the two gestures
+//!   cannot both fire.
 //! - **Encoder single click** toggles VSET mode: while on, the status line reads
 //!   `>V-SET` + `v_set`, the header shows Fine/Coarse, and encoder rotation trims
 //!   the setpoint with the active step. Rotation is ignored outside VSET mode.
@@ -48,6 +55,23 @@ use crate::ui::input::InputEvent;
 
 /// Dispatch one input event according to the active screen.
 pub fn apply_input(app: &mut AppState, ev: InputEvent) {
+    // Global debug gesture: a BTN3 hold toggles the analog debug display (Vin
+    // plus the output V/I/P) between the INA228 monitors and the MCU ADC path.
+    // It is handled before the screen dispatch so it works everywhere (including
+    // a running sweep) and never also performs BTN3's short-press navigation.
+    if ev == InputEvent::Btn3Long {
+        app.ui.adc_display = !app.ui.adc_display;
+        crate::ulog::info!(
+            "ui: analog display source -> {}",
+            if app.ui.adc_display {
+                "ADC (BTN3 debug)"
+            } else {
+                "INA/auto"
+            }
+        );
+        return;
+    }
+
     match app.ui.screen {
         MenuScreen::Main => {
             // A pending/running/finished sweep owns the Main screen's input.
@@ -65,13 +89,15 @@ pub fn apply_input(app: &mut AppState, ev: InputEvent) {
                     app.ui.screen = MenuScreen::CvSetpoint;
                 }
                 InputEvent::Btn1 => {
-                    // BTN1 toggles the selected regulation mode; the badge then
-                    // shows CV/CC even while the output is off so the choice is
-                    // visible before enabling.
-                    app.supply.mode = match app.supply.mode {
-                        SupplyMode::Cv => SupplyMode::Cc,
-                        _ => SupplyMode::Cv,
-                    };
+                    // Normal operation follows the load automatically (CV when
+                    // unloaded, CC once the I-LIM ceiling is reached). BTN1
+                    // overrides that: force CV and arm the over-current trip, so
+                    // a load still above I-LIM latches OVERCURRENT instead of
+                    // settling into CC. Pressing it again returns to automatic
+                    // tracking. The badge always reflects `mode`, so forcing CV
+                    // is visible even while the output is off.
+                    app.supply.cv_force = !app.supply.cv_force;
+                    app.supply.mode = SupplyMode::Cv;
                 }
                 InputEvent::Btn2 => toggle_output(app),
                 InputEvent::EncBtn => {
@@ -100,6 +126,8 @@ pub fn apply_input(app: &mut AppState, ev: InputEvent) {
                         nudge_vset(app, d, step);
                     }
                 }
+                // Handled globally at the top of `apply_input`.
+                InputEvent::Btn3Long => {}
             }
         }
         MenuScreen::CvSetpoint => {
@@ -198,6 +226,8 @@ pub fn apply_input(app: &mut AppState, ev: InputEvent) {
             }
             // The double click is a Main-screen gesture only.
             InputEvent::EncDoubleClick => {}
+            // Handled globally at the top of `apply_input`.
+            InputEvent::Btn3Long => {}
         },
         MenuScreen::Settings => match ev {
             InputEvent::EncTurn(d) => cfg_move_selection(app, d),
@@ -206,6 +236,8 @@ pub fn apply_input(app: &mut AppState, ev: InputEvent) {
                 app.ui.screen = MenuScreen::Main;
             }
             InputEvent::Btn2 | InputEvent::EncDoubleClick => {}
+            // Handled globally at the top of `apply_input`.
+            InputEvent::Btn3Long => {}
         },
         MenuScreen::EepromFlash => match ev {
             InputEvent::Btn2 | InputEvent::Btn3 => {
@@ -242,6 +274,13 @@ fn toggle_output(app: &mut AppState) {
         app.supply.enabled = false;
     } else {
         app.supply.enabled = !app.supply.enabled;
+    }
+    if !app.supply.enabled {
+        // A deliberate disable (or fault recovery) returns the supply to its
+        // normal automatic CV↔CC tracking; the forced-CV override is a property
+        // of the run, not a persistent setting.
+        app.supply.cv_force = false;
+        app.supply.mode = SupplyMode::Cv;
     }
 }
 

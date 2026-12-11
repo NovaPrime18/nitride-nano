@@ -5,6 +5,8 @@ Embassy-based Rust firmware for the **STM32G474CEU6** on the nitride-nano pocket
 ## Features
 
 - **CV/CC control** via 12-bit DAC (PA4 CV, PA6 CC) referenced to VREF+ = +3V3 (the on-board tie; the internal VREFBUF is left high-Z); open-loop CV driven as an (inverted) map from setpoint to DAC code, derived analytically from the LT8390A feedback divider (R19/R20/R36), with code-rate slew limiting (no feedback loop)
+- **Automatic CV↔CC tracking** — the firmware mirrors the LT8390A's own crossover: CV while unloaded/below I-LIM, CC once the load reaches it, and back to CV when the load falls away (hysteresis in `board::CC_AUTO_*`). BTN1 forces CV and turns a still-overloaded output into a latched `OVERCURRENT` instead of accepting CC
+- **ADC debug display** — hold BTN3 for 1 s to show `Vin`/`Vout`/`Iout`/`Pout` from the MCU ADC path (dividers + ISMON) instead of the INA228s; the source badge flips to `ADC`. Display-only, so control and protection are unaffected
 - **Switchable CC sense range** (`High-Gain`, PB6): ×1 directly across R96, or ×10 through the U14 INA241A1, giving 2.5–20 A or 0.3–5 A with ten times the resolution. The pin only moves while the output is parked, because a range change is a ×10 step in CC loop gain
 - **Sequenced output stage**: `Conv-Disable` (PB1) enables the converter with the bridge parked through `CNV-EN-LOADEN` (PB3); raising that starts conversion, and `PWR_G` (PB2) connects the load only after `Vsense_REG_OUT` reaches the setpoint, verified against the output INA228
 - **ADC telemetry** on PA0 (`Vsense_REG_OUT`) / PA1 / PA3 (`ISMON`) / PA7 / PA9
@@ -399,12 +401,27 @@ routes to the same field**, and both render identically (`>V-SET` tag plus the
 
 Main-screen controls:
 
-* **BTN1** cycles the selected regulation mode, CV ↔ CC. The header badge shows
-  the selection while the output is off and the detected loop while it runs.
+* **BTN1** forces CV and arms the over-current trip. Normal operation needs no
+  button: the controller follows the LT8390A's crossover automatically — CV while
+  the load is below the I-LIM setpoint, CC once the load reaches it, back to CV
+  when the load falls away — and the header badge follows that effective mode.
+  With CV forced, a load still above I-LIM cannot settle into CC: after
+  `board::CV_FORCE_OCP_MS` (50 ms) the supply latches **OVERCURRENT** and parks,
+  exactly like a CV supply with an over-current trip. Pressing BTN1 again (or
+  disabling the output, or clearing a latched fault with BTN2) returns to the
+  automatic CV↔CC behaviour.
 * **BTN2** enables/disables the converter. When a protection fault is latched,
   the first press clears the latch and keeps the output off (a deliberate
   two-step recovery); a second press enables.
 * **BTN3** moves on to the next screen: Main → V-SET → I-LIM → PD → CFG → Main.
+  The short-press action now fires on release; holding BTN3 for
+  `board::BTN3_LONG_PRESS_MS` (1 s) instead toggles the analog debug display:
+  `Vin` from the PA7 divider and `Vout`/`Iout`/`Pout` from the PA0 divider and
+  ISMON, instead of the two INA228 monitors. The header badge above `Pout` reads
+  `ADC` while the debug source is forced. This is display-only — control,
+  protection and the sweep log keep using their normal telemetry — and the
+  input-side `Iin` has no analog counterpart, so it stays on the input INA228,
+  as does the derived `Eff` readout (it needs both INA monitors to be valid).
 * **Encoder click** toggles VSET mode. While it is on, the bottom line reads
   `>V-SET` with the voltage setpoint and the header shows the step mode; turning
   the encoder trims `v_set` by 100 mV (Fine) or 1 V (Coarse). Clicking again, or
@@ -424,8 +441,9 @@ VSET mode, so the two routes are never active at once.
 The voltage setpoint is floored at `board::VSET_MIN_MV` (3 V): the LT8390A cannot
 regulate below its `LOADTG` minimum, so a lower setpoint would just time out in the
 rev3 ramp stage and latch `OUTPUT FAIL`. The current setpoint spans
-`CC_SET_MIN_MA` … `CC_SET_MAX_MA` (0.35–20 A); the I-LIM badge shows which sense
-range is actually in force and appends `*` when the setpoint wants the other one.
+`CC_SET_MIN_MA` … `CC_SET_MAX_MA` (0.465–20 A; the ×10 minimum includes the
+365 mA loop offset); the I-LIM badge shows which sense range is actually in force
+and appends `*` when the setpoint wants the other one.
 
 Setpoint readouts use one fractional digit (`SET 30.0V`); the measurement columns
 keep three (`12.000 V`).
@@ -534,10 +552,13 @@ Both INA228s are configured for a **2 mΩ** shunt (input R60, output R96),
 (`INA228_*`). rev2's input shunt was 8 mΩ (`SHUNT_CAL = 4000`); a rev2 board
 running this firmware would read input current 4× low.
 
-The CC loop's low-end offsets (`CC_CURRENT_OFFSET_MA_1X` / `_10X`) are **0 pending
-a rev3 measurement**: the rev2 figure (3650 mA) was taken on a different, high-side
-sense node and does not transfer. Re-measure per range by setting two low
-setpoints and taking the intercept of `actual − setpoint`, then re-run a
-mid-range point to confirm. See
+The CC loop's current offsets (`CC_CURRENT_OFFSET_MA_1X` / `_10X`) are the
+LT8390A EA2 input offset expressed as output current: **3650 mA** on the ×1 path
+and **365 mA** on the ×10 path (the 10× front end attenuates it). They are
+subtracted from the setpoint before the CTRL map, so the I-LIM number is the
+current actually drawn. This is why a 6 A ×1 setpoint used to deliver ~10 A when
+the constants were zero. Re-fit per board by setting two low setpoints in each
+range and taking the intercept of `actual − setpoint`, then re-run a mid-range
+point to confirm. See
 [`analysis/CC_RANGE_1_TO_20A.md`](analysis/CC_RANGE_1_TO_20A.md) and
 [`analysis/REV3_CC_RANGE_FRONTEND.md`](analysis/REV3_CC_RANGE_FRONTEND.md).

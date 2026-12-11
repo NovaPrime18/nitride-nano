@@ -12,6 +12,12 @@
 //! clears `last_event` every [`board::INPUT_POLL_MS`]; it must survive that drain
 //! for the length of the double-click window.
 //!
+//! `BTN3` has a similar two-gesture split: a short click is the normal screen
+//! action, while holding it for [`board::BTN3_LONG_PRESS_MS`] emits
+//! [`InputEvent::Btn3Long`] (the analog debug display source). The short event
+//! is deferred to **release** here as well, so a hold cannot also navigate; a
+//! normal click still costs only its physical press duration.
+//!
 //! # Buttons that need an analog level
 //!
 //! `BTN2`/`BTN3` are ordinary active-low GPIOs, but two buttons on rev3 are not
@@ -40,6 +46,11 @@ pub enum InputEvent {
     Btn1,
     Btn2,
     Btn3,
+    /// BTN3 held for [`board::BTN3_LONG_PRESS_MS`]: toggle the analog debug
+    /// display (Vin and the output V/I/P) between the INA228 monitors and the
+    /// MCU ADC path. The short-press action is suppressed for this gesture (see
+    /// [`Self::Btn3`]).
+    Btn3Long,
     /// Single click of the encoder button (deferred; see the module docs).
     EncBtn,
     /// Two encoder-button clicks inside [`board::ENC_DOUBLE_CLICK_MS`].
@@ -73,6 +84,11 @@ pub struct InputHandler {
     /// first poll — that is what made a stuck `BUTT_1` flip the supply mode at
     /// every boot instead of doing nothing.
     armed: [bool; 4],
+    /// A debounced BTN3 press is in progress and its short action has not been
+    /// emitted yet. The short event fires on release; reaching
+    /// [`board::BTN3_LONG_PRESS_MS`] while still held turns it into
+    /// [`InputEvent::Btn3Long`] instead.
+    btn3_pending: bool,
 }
 
 impl InputHandler {
@@ -84,6 +100,7 @@ impl InputHandler {
             pressed_prev: [false; 4],
             fired: [false; 4],
             armed: [false; 4],
+            btn3_pending: false,
         }
     }
 
@@ -137,7 +154,7 @@ impl InputHandler {
 
         self.check_button(0, btn1_pressed, InputEvent::Btn1);
         self.check_button(1, btn2.is_low(), InputEvent::Btn2);
-        self.check_button(2, btn3.is_low(), InputEvent::Btn3);
+        self.check_btn3(btn3.is_low());
         self.check_enc_button(enc_btn_pressed);
     }
 
@@ -148,6 +165,39 @@ impl InputHandler {
     fn check_button(&mut self, idx: usize, pressed: bool, ev: InputEvent) {
         if self.debounced_press(idx, pressed) {
             self.last_event = Some(ev);
+        }
+    }
+
+    /// BTN3 has two gestures: a short click (the normal screen action) and a
+    /// long hold that toggles the ADC debug source. The short event is deferred
+    /// to release so holding the button for a second cannot also advance the
+    /// screen; a normal click still costs only its physical press duration.
+    fn check_btn3(&mut self, pressed: bool) {
+        if self.debounced_press(2, pressed) {
+            self.btn3_pending = true;
+        }
+
+        if self.btn3_pending && pressed {
+            let held_ms = Instant::now().duration_since(self.press_at[2]).as_millis();
+            if held_ms >= board::BTN3_LONG_PRESS_MS {
+                // Fire once, while the button is still down, so the display
+                // updates immediately; the release below then does nothing.
+                self.btn3_pending = false;
+                self.last_event = Some(InputEvent::Btn3Long);
+            }
+            return;
+        }
+
+        if !pressed && self.btn3_pending {
+            // Released before the hold threshold (or the threshold poll missed
+            // by one 5 ms sample): emit the normal short click.
+            self.btn3_pending = false;
+            let held_ms = Instant::now().duration_since(self.press_at[2]).as_millis();
+            self.last_event = Some(if held_ms >= board::BTN3_LONG_PRESS_MS {
+                InputEvent::Btn3Long
+            } else {
+                InputEvent::Btn3
+            });
         }
     }
 

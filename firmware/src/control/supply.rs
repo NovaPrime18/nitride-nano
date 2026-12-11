@@ -465,6 +465,7 @@ pub struct SupplyController {
     // Edge-detection state for the change-triggered lines.
     last_enabled: bool,
     last_mode: SupplyMode,
+    last_cv_force: bool,
     last_fault: Fault,
     last_stage: Stage,
     last_power_clamped: bool,
@@ -473,6 +474,12 @@ pub struct SupplyController {
     last_sagging: bool,
     last_deep_buck: bool,
     last_startup_clamped: bool,
+    /// First tick the "load is above I-LIM" condition was seen. Drives both the
+    /// automatic CV→CC entry and the forced-CV over-current debounce.
+    cc_demand_since: Option<Instant>,
+    /// First tick the "load has released / voltage recovered" condition was
+    /// seen. Drives the CC→CV exit debounce.
+    cc_release_since: Option<Instant>,
 }
 
 impl SupplyController {
@@ -501,6 +508,7 @@ impl SupplyController {
             last_log: Instant::now(),
             last_enabled: false,
             last_mode: SupplyMode::Off,
+            last_cv_force: false,
             last_fault: Fault::None,
             last_stage: Stage::Off,
             last_power_clamped: false,
@@ -509,6 +517,8 @@ impl SupplyController {
             last_sagging: false,
             last_deep_buck: false,
             last_startup_clamped: false,
+            cc_demand_since: None,
+            cc_release_since: None,
         }
     }
 
@@ -534,6 +544,146 @@ impl SupplyController {
             Fault::OutputAboveSetpoint => "OUTPUT_ABOVE_SETPOINT",
             Fault::PreflightFailed => "PREFLIGHT_FAILED",
             Fault::SenseOpen => "SENSE_OPEN",
+        }
+    }
+
+    /// Follow the LT8390A's hardware CV↔CC crossover in
+    /// [`crate::state::SupplyState::mode`], and enforce the forced-CV
+    /// over-current rule.
+    ///
+    /// A normal bench supply has no "CC mode" switch: it holds the voltage
+    /// until the load asks for more than the I-LIM setpoint, the current loop
+    /// takes over, and CV resumes when the load falls back. The chip already
+    /// does that in hardware; this function mirrors it into the firmware state
+    /// (so the OLED badge and the over-current policy follow) with hysteresis.
+    ///
+    /// BTN1 sets [`crate::state::SupplyState::cv_force`], which suppresses the
+    /// automatic CC entry. Because the hardware current limit is still armed, a
+    /// load above I-LIM cannot run away — it shows up as the same "current at
+    /// the limit with the output drooping" condition, and after
+    /// [`board::CV_FORCE_OCP_MS`] it latches [`Fault::OverCurrent`], exactly
+    /// like a CV supply with an over-current trip.
+    ///
+    /// Runs before the sequencer so a forced-CV trip parks the stage in the
+    /// same tick.
+    fn track_cv_cc(
+        &mut self,
+        app: &mut crate::state::AppState,
+        stage: Stage,
+        i_limit: u32,
+        i_best_ma: u32,
+    ) {
+        // A latched fault parks the output and returns the next enable to the
+        // normal automatic behaviour.
+        if app.supply.fault != Fault::None {
+            app.supply.cv_force = false;
+            app.supply.mode = SupplyMode::Cv;
+            self.cc_demand_since = None;
+            self.cc_release_since = None;
+            return;
+        }
+
+        // A CAL/PERF sweep owns the mode (every point is a CV point).
+        if app.sweep.phase != SweepPhase::Off {
+            app.supply.cv_force = false;
+            self.cc_demand_since = None;
+            self.cc_release_since = None;
+            return;
+        }
+
+        let now = Instant::now();
+        let tele = app.telemetry;
+        let vset = app.supply.v_set_mv;
+        let running = matches!(stage, Stage::SwitchOn | Stage::Running);
+
+        // "The load wants more than I-LIM": current at the ceiling *and* the
+        // output has actually fallen away from the setpoint. A load just under
+        // the limit keeps its voltage and stays CV.
+        let demand = running
+            && i_limit > 0
+            && (i_best_ma as u64) * 100 >= (i_limit as u64) * board::CC_AUTO_ENTER_PCT as u64
+            && (tele.vout_mv as u64) * 100 < (vset as u64) * board::CC_AUTO_DROOP_PCT as u64;
+
+        // Release on either side of the hysteresis: current well below the
+        // limit, or the output has recovered. `!running` parks the state too.
+        let released = !running
+            || i_limit == 0
+            || (i_best_ma as u64) * 100 < (i_limit as u64) * board::CC_AUTO_EXIT_PCT as u64
+            || (tele.vout_mv as u64) * 100 >= (vset as u64) * board::CC_AUTO_RECOVER_PCT as u64;
+
+        if demand {
+            self.cc_demand_since.get_or_insert(now);
+        } else {
+            self.cc_demand_since = None;
+        }
+        if released {
+            self.cc_release_since.get_or_insert(now);
+        } else {
+            self.cc_release_since = None;
+        }
+
+        if app.supply.cv_force {
+            app.supply.mode = SupplyMode::Cv;
+            let over = self
+                .cc_demand_since
+                .is_some_and(|t| now.duration_since(t).as_millis() >= board::CV_FORCE_OCP_MS);
+            if over {
+                ulog::warn!(
+                    "Fault::OverCurrent (forced CV): BTN1 has CV forced and the load is still above I-LIM - iout={} mA >= {}% of i_limit={} mA, vout={} mV < {}% of vset={} mV. Automatic tracking would have entered CC here; forced CV trips instead",
+                    i_best_ma,
+                    board::CC_AUTO_ENTER_PCT,
+                    i_limit,
+                    tele.vout_mv,
+                    board::CC_AUTO_DROOP_PCT,
+                    vset
+                );
+                app.supply.fault = Fault::OverCurrent;
+                app.supply.enabled = false;
+                app.supply.cv_force = false;
+                self.cc_demand_since = None;
+            }
+            return;
+        }
+
+        match app.supply.mode {
+            SupplyMode::Cv => {
+                let entered = self
+                    .cc_demand_since
+                    .is_some_and(|t| now.duration_since(t).as_millis() >= board::CC_AUTO_ENTER_MS);
+                if entered {
+                    app.supply.mode = SupplyMode::Cc;
+                    self.cc_release_since = None;
+                    ulog::info!(
+                        "supply: automatic CV->CC crossover: iout={} mA at {}% of i_limit={} mA, vout={} mV below {}% of vset={} mV",
+                        i_best_ma,
+                        board::CC_AUTO_ENTER_PCT,
+                        i_limit,
+                        tele.vout_mv,
+                        board::CC_AUTO_DROOP_PCT,
+                        vset
+                    );
+                }
+            }
+            SupplyMode::Cc => {
+                let exited = self
+                    .cc_release_since
+                    .is_some_and(|t| now.duration_since(t).as_millis() >= board::CC_AUTO_EXIT_MS);
+                if exited {
+                    app.supply.mode = SupplyMode::Cv;
+                    self.cc_demand_since = None;
+                    ulog::info!(
+                        "supply: automatic CC->CV recovery: iout={} mA below {}% of i_limit={} mA or vout={} mV recovered to {}% of vset={} mV",
+                        i_best_ma,
+                        board::CC_AUTO_EXIT_PCT,
+                        i_limit,
+                        tele.vout_mv,
+                        board::CC_AUTO_RECOVER_PCT,
+                        vset
+                    );
+                }
+            }
+            // `Off` is a service-park state; normal operation is CV.
+            SupplyMode::Off => app.supply.mode = SupplyMode::Cv,
         }
     }
 
@@ -768,15 +918,6 @@ impl SupplyController {
             self.preflight_refused = false;
         }
 
-        // Two independent "off" requests, deliberately not merged into one flag:
-        // `enabled` is the user's intent (BTN2, fault latches), `pd_park` is the
-        // PD task holding the stage off while it changes the input rail. Keeping
-        // them apart means a rail change can never be mistaken for the user
-        // switching the supply off — and a button press during a renegotiation
-        // can never be overwritten by the re-enable at the end of it.
-        let want_on =
-            app.supply.enabled && !app.supply.pd_park && app.supply.fault == Fault::None;
-
         // Current-limit budget. The output current ceiling is the user setpoint
         // (bounded by the design max) further limited by the *power* available
         // at the present output voltage. The PD contract's current is
@@ -808,6 +949,23 @@ impl SupplyController {
         // This is the first thing to check when the converter current-limits well
         // below the number on the CC screen.
         let power_clamped = i_power_cap < i_cap;
+
+        // Follow the hardware's CV↔CC crossover (and apply the forced-CV trip)
+        // before the sequencer steps, so a forced-CV over-current parks the
+        // stage in this tick rather than the next one.
+        let stage_now = app.supply.stage;
+        self.track_cv_cc(app, stage_now, i_limit, i_best_ma);
+
+        // Two independent "off" requests, deliberately not merged into one flag:
+        // `enabled` is the user's intent (BTN2, fault latches), `pd_park` is the
+        // PD task holding the stage off while it changes the input rail. Keeping
+        // them apart means a rail change can never be mistaken for the user
+        // switching the supply off — and a button press during a renegotiation
+        // can never be overwritten by the re-enable at the end of it.
+        //
+        // Computed after `track_cv_cc` so a forced-CV over-current parks the
+        // stage in the same tick.
+        let want_on = app.supply.enabled && !app.supply.pd_park && app.supply.fault == Fault::None;
 
         // Step the three-pin power-up sequence. It reads the *fast* ADC output
         // voltage, not the INA228's, so a 1 ms tick can act on it.
@@ -1006,7 +1164,18 @@ impl SupplyController {
                     // the top of `tick`). Use the best of ISMON/U12: if the mux
                     // path is dead this trip is the only over-current backstop
                     // left, and U12 still sees the load.
+                    //
+                    // Automatic tracking enters CC at 98 % of the limit, well
+                    // below this 115 % runaway margin, so in normal CV this is a
+                    // backstop rather than the working CC crossover. A real load
+                    // step can overshoot 15 % while `track_cv_cc` is still in its
+                    // entry debounce; `cc_demand_since` is the signal that this
+                    // is a CC crossover, not a runaway, so do not trip on it.
+                    // Forced CV already trips on that demand condition; this
+                    // remains the second line of defence.
                     if app.supply.mode == SupplyMode::Cv
+                        && app.supply.fault == Fault::None
+                        && self.cc_demand_since.is_none()
                         && matches!(out.stage, Stage::SwitchOn | Stage::Running)
                         && i_best_ma > i_limit * board::IOUT_TRIP_MARGIN_PCT / 100
                     {
@@ -1020,7 +1189,7 @@ impl SupplyController {
                             tele.vout_mv,
                             app.supply.v_set_mv,
                             self.cc.code,
-                            CcDac::current_ma_for_code(self.cc.code, range)
+                            CcDac::estimated_current_ma(self.cc.code, range)
                         );
                         app.supply.fault = Fault::OverCurrent;
                     }
@@ -1230,12 +1399,14 @@ impl SupplyController {
 
         if enabled != self.last_enabled
             || app.supply.mode != self.last_mode
+            || app.supply.cv_force != self.last_cv_force
             || app.supply.fault != self.last_fault
             || stage != self.last_stage
         {
             ulog::info!(
-                "supply: state change mode={} stage={} range={:?} en={} fault={} vout={} iout={} vset={} iset={}",
+                "supply: state change mode={} forced_cv={} stage={} range={:?} en={} fault={} vout={} iout={} vset={} iset={}",
                 Self::mode_str(app.supply.mode),
+                app.supply.cv_force,
                 stage.label(),
                 range,
                 enabled,
@@ -1269,7 +1440,7 @@ impl SupplyController {
                 i_limit,
                 self.cc.code,
                 CcDac::ctrl_mv_for_code(self.cc.code),
-                CcDac::current_ma_for_code(self.cc.code, range)
+                CcDac::estimated_current_ma(self.cc.code, range)
             );
         }
 
@@ -1282,7 +1453,7 @@ impl SupplyController {
                 tele.iout_ma,
                 CvDac::implied_fb_mv(tele.vout_mv, self.cv.code),
                 i_limit,
-                CcDac::current_ma_for_code(self.cc.code, range),
+                CcDac::estimated_current_ma(self.cc.code, range),
                 CcDac::ctrl_mv_for_code(self.cc.code),
                 CvDac::nominal_dac_mv(self.cv.code),
                 CvDac::implied_dac_mv(tele.vout_mv),
@@ -1313,6 +1484,7 @@ impl SupplyController {
 
         self.last_enabled = enabled;
         self.last_mode = app.supply.mode;
+        self.last_cv_force = app.supply.cv_force;
         self.last_fault = app.supply.fault;
         self.last_stage = stage;
         self.last_power_clamped = power_clamped;
@@ -1349,7 +1521,7 @@ impl SupplyController {
             self.cv_servo.mode.label(),
             self.cc.code,
             CcDac::ctrl_mv_for_code(self.cc.code),
-            CcDac::current_ma_for_code(self.cc.code, range)
+            CcDac::estimated_current_ma(self.cc.code, range)
         );
         ulog::info!(
             "supply[lim]: i_cap={} p_cap={} i_power_cap={} i_limit={} power_clamped={} cc_active={}",

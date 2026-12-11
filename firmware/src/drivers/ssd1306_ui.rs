@@ -271,23 +271,15 @@ impl Ssd1306Ui {
             self.draw_header_label_or_temps(app);
         }
 
-        // Running: the badge shows the *detected* loop, not the user's selection
-        // — the LT8390A switches CV↔CC on its own, so `cc_active` (set by
-        // `control::supply` from the measured output vs the commanded current
-        // limit) is the honest indication. Disabled: show the *selected* mode so
-        // pressing BTN1 to choose CC/CC is visible before the output is turned on.
-        let mode = if app.supply.enabled {
-            if app.supply.cc_active {
-                "CC"
-            } else {
-                "CV"
-            }
-        } else {
-            match app.supply.mode {
-                SupplyMode::Cv => "CV",
-                SupplyMode::Cc => "CC",
-                SupplyMode::Off => "--",
-            }
+        // The badge always shows the *effective* mode. `SupplyMode` now follows
+        // the LT8390A's CV↔CC crossover automatically (`control::supply`), so it
+        // reads CV when unloaded, CC once the load reaches the I-LIM ceiling, and
+        // returns to CV when the load falls back. Forced CV from BTN1 also shows
+        // here, which makes it visible before the output is enabled.
+        let mode = match app.supply.mode {
+            SupplyMode::Cv => "CV",
+            SupplyMode::Cc => "CC",
+            SupplyMode::Off => "--",
         };
         self.display.draw_str(COL_MODE, ROW_HEADER, mode);
         // The enable badge doubles as the rev3 sequence indicator: a transient
@@ -321,12 +313,13 @@ impl Ssd1306Ui {
     /// Input readings side by side, each with its unit.  The Iin field is also
     /// where a missing input monitor or PD source is reported.
     fn draw_input_values(&mut self, app: &AppState) {
-        // Vin — the INA228 when present, otherwise the ADC's Vbus fallback.
+        // Vin — the INA228 when present, otherwise the ADC's Vbus fallback. The
+        // BTN3 debug source forces the ADC divider via `screen_vin_mv()`.
         self.display.draw_str(COL_IN_LABEL, ROW_IN_VALUES, "Vin");
         self.display
             .fill_rect(IN_VALUE_CLEAR_X, ROW_IN_VALUES, IN_VALUE_CLEAR_W, 8);
         let mut vin_buf = [0u8; 8];
-        let vin = fmt_value(&mut vin_buf, app.telemetry.vin_mv);
+        let vin = fmt_value(&mut vin_buf, app.screen_vin_mv());
         self.display.draw_str(
             COL_IN_VALUE_RIGHT.saturating_sub(vin.len() as u8 * FONT_W),
             ROW_IN_VALUES,
@@ -400,7 +393,7 @@ impl Ssd1306Ui {
             IN_BAR0_LEFT,
             IN_BAR0_RIGHT,
             ROW_IN_BARS,
-            app.telemetry.vin_mv,
+            app.screen_vin_mv(),
             VIN_RANGE,
         );
         draw_bar(
@@ -417,11 +410,13 @@ impl Ssd1306Ui {
     /// values: `INA` while the U12 output monitor (R96 shunt) is answering, `ADC`
     /// when they have fallen back to the MCU divider / ISMON path.
     ///
-    /// The badge follows `out_ina.held`, which is what `display_*` uses, so the
-    /// label always names the source the numbers on the next row actually came
-    /// from. `held` outlasts `ok` by [`crate::board::INA228_DISPLAY_HOLD_MS`] of
-    /// failed reads, so a short burst of bus errors no longer flips a healthy
-    /// monitor to `ADC` and back.
+    /// The badge follows [`AppState::screen_output_adc`], the same predicate the
+    /// value getters use, so the label always names the source the numbers on the
+    /// next row actually came from. That predicate includes the BTN3 debug
+    /// override, so holding BTN3 flips both the numbers and this badge to `ADC`.
+    /// `held` outlasts `ok` by [`crate::board::INA228_DISPLAY_HOLD_MS`] of failed
+    /// reads, so a short burst of bus errors no longer flips a healthy monitor to
+    /// `ADC` and back.
     fn draw_output_header(&mut self, app: &AppState) {
         self.display.draw_str(OUT_COL0_LEFT, ROW_OUT_LABELS, "Vout");
         self.display.draw_str(OUT_COL1_LEFT, ROW_OUT_LABELS, "Iout");
@@ -430,10 +425,10 @@ impl Ssd1306Ui {
         self.display.draw_str(
             OUT_COL2_RIGHT - 3 * FONT_W,
             ROW_OUT_LABELS,
-            if app.telemetry.out_ina.held {
-                "INA"
-            } else {
+            if app.screen_output_adc() {
                 "ADC"
+            } else {
+                "INA"
             },
         );
     }
@@ -445,7 +440,7 @@ impl Ssd1306Ui {
             OUT_COL0_LEFT,
             OUT_COL0_RIGHT,
             ROW_OUT_VALUES,
-            app.telemetry.display_vout_mv(),
+            app.screen_vout_mv(),
             "V",
         );
         draw_column_value(
@@ -453,7 +448,7 @@ impl Ssd1306Ui {
             OUT_COL1_LEFT,
             OUT_COL1_RIGHT,
             ROW_OUT_VALUES,
-            app.telemetry.display_iout_ma(),
+            app.screen_iout_ma(),
             "A",
         );
         draw_column_value(
@@ -461,7 +456,7 @@ impl Ssd1306Ui {
             OUT_COL2_LEFT,
             OUT_COL2_RIGHT,
             ROW_OUT_VALUES,
-            app.telemetry.display_pout_mw(),
+            app.screen_pout_mw(),
             "W",
         );
     }
@@ -473,7 +468,7 @@ impl Ssd1306Ui {
             OUT_BAR0_LEFT,
             OUT_BAR0_RIGHT,
             ROW_OUT_BARS,
-            app.telemetry.display_vout_mv(),
+            app.screen_vout_mv(),
             VOUT_RANGE,
         );
         draw_bar(
@@ -481,7 +476,7 @@ impl Ssd1306Ui {
             OUT_BAR1_LEFT,
             OUT_BAR1_RIGHT,
             ROW_OUT_BARS,
-            app.telemetry.display_iout_ma(),
+            app.screen_iout_ma(),
             IOUT_RANGE,
         );
         draw_bar(
@@ -489,7 +484,7 @@ impl Ssd1306Ui {
             OUT_BAR2_LEFT,
             OUT_BAR2_RIGHT,
             ROW_OUT_BARS,
-            app.telemetry.display_pout_mw(),
+            app.screen_pout_mw(),
             POUT_RANGE,
         );
     }
@@ -497,8 +492,8 @@ impl Ssd1306Ui {
     /// Thin bar showing output power relative to the configured v_set × i_set ceiling.
     fn draw_power_bar(&mut self, app: &AppState) {
         let max_mw = ((app.supply.v_set_mv as u64 * app.supply.i_set_ma as u64) / 1_000).max(1);
-        let bar_len = ((app.telemetry.display_pout_mw() as u64 * DISPLAY_W as u64) / max_mw)
-            .min(DISPLAY_W as u64) as u8;
+        let bar_len =
+            ((app.screen_pout_mw() as u64 * DISPLAY_W as u64) / max_mw).min(DISPLAY_W as u64) as u8;
 
         // Clear the whole row first so a shrinking bar doesn't leave its old
         // length lit.

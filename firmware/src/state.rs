@@ -505,6 +505,10 @@ pub struct OutInaTelemetry {
 #[derive(Clone, Copy, Debug)]
 pub struct Telemetry {
     pub vin_mv: u32,
+    /// Input-bus voltage from the PA7 ADC divider alone, independent of the
+    /// input INA228. `vin_mv` prefers U9 when it is live; this field always
+    /// carries the analog path, for the BTN3 debug display.
+    pub vin_adc_mv: u32,
     pub vout_mv: u32,
     pub iout_ma: u32,
     pub pout_mw: u32,
@@ -566,6 +570,52 @@ impl Telemetry {
 }
 
 impl AppState {
+    /// True when the screen's output V/I/P values must come from the MCU ADC
+    /// path: either the BTN3 debug override is active, or U12 is not fit to
+    /// show (the normal fallback). The OLED's source badge uses the same
+    /// predicate, so the label can never disagree with the numbers.
+    pub fn screen_output_adc(&self) -> bool {
+        self.ui.adc_display || !self.telemetry.out_ina.held
+    }
+
+    /// Input-bus voltage for the OLED: the PA7 ADC divider in the BTN3 debug
+    /// source, otherwise the normal INA-preferred [`Telemetry::vin_mv`].
+    pub fn screen_vin_mv(&self) -> u32 {
+        if self.ui.adc_display {
+            self.telemetry.vin_adc_mv
+        } else {
+            self.telemetry.vin_mv
+        }
+    }
+
+    /// Output voltage for the OLED. [`Telemetry::display_vout_mv`] already
+    /// covers the INA/fallback choice; the debug override forces the ADC side.
+    pub fn screen_vout_mv(&self) -> u32 {
+        if self.ui.adc_display {
+            self.telemetry.vout_mv
+        } else {
+            self.telemetry.display_vout_mv()
+        }
+    }
+
+    /// Output current for the OLED (see [`Self::screen_vout_mv`]).
+    pub fn screen_iout_ma(&self) -> u32 {
+        if self.ui.adc_display {
+            self.telemetry.iout_ma
+        } else {
+            self.telemetry.display_iout_ma()
+        }
+    }
+
+    /// Output power for the OLED (see [`Self::screen_vout_mv`]).
+    pub fn screen_pout_mw(&self) -> u32 {
+        if self.ui.adc_display {
+            self.telemetry.pout_mw
+        } else {
+            self.telemetry.display_pout_mw()
+        }
+    }
+
     /// Is anything on the USB-PD bus answering?
     ///
     /// Historically this meant "USB-C VBUS is present": the PD bus
@@ -588,6 +638,7 @@ impl Default for Telemetry {
     fn default() -> Self {
         Self {
             vin_mv: 0,
+            vin_adc_mv: 0,
             vout_mv: 0,
             iout_ma: 0,
             pout_mw: 0,
@@ -637,7 +688,17 @@ impl CvServoState {
 /// Setpoints, slew state, and caps for the programmable output stage.
 #[derive(Clone, Copy, Debug)]
 pub struct SupplyState {
+    /// The *effective* regulation mode. In normal operation the controller
+    /// follows the hardware's CV↔CC crossover automatically (see
+    /// `board::CC_AUTO_*`), so this changes with the load and always matches the
+    /// OLED badge. It is also the mode the CC/OCP policy is evaluated in.
     pub mode: SupplyMode,
+    /// User override from BTN1: force CV and arm the over-current trip instead
+    /// of accepting the automatic CC crossover. With a load still above the
+    /// I-LIM setpoint the controller latches [`Fault::OverCurrent`] and clears
+    /// this flag, so recovery returns to the normal automatic behaviour.
+    /// Ignored while a CAL/PERF sweep owns the mode.
+    pub cv_force: bool,
     /// The *user's* intent: the output should be on. Only the input/UI path and
     /// the fault latches clear this. A PD rail change does **not** touch it —
     /// see [`Self::pd_park`].
@@ -660,9 +721,9 @@ pub struct SupplyState {
     pub input_current_cap_ma: u32,
     /// Detected operating loop: true while the LT8390A is current-limiting
     /// (output at/below the setpoint and the measured current at the commanded
-    /// limit). This is set by [`crate::control::supply`] each tick and is *not*
-    /// the same as the user-selected [`SupplyMode`]: the LT8390A transitions
-    /// CV↔CC by itself, so the OLED badge reflects this field.
+    /// limit). This is set by [`crate::control::supply`] each tick and is the
+    /// raw hardware verdict behind the automatic [`Self::mode`] tracking; the
+    /// mode has the hysteresis/debounce, so this can lead it by a few ticks.
     pub cc_active: bool,
     /// rev3: where the three-pin power-up sequence currently is. Published by the
     /// sequencer in [`crate::control::sequencer`] and rendered on the OLED.
@@ -686,11 +747,13 @@ pub struct SupplyState {
 impl Default for SupplyState {
     fn default() -> Self {
         Self {
-            // Boot in CV: the LT8390A regulates voltage until the load asks for
-            // more than the CC ceiling, and the user only has to press BTN1 on
-            // the main screen to switch the selected mode. `Off` is reserved for
+            // Boot in automatic CV: the LT8390A regulates voltage until the load
+            // asks for more than the I-LIM setpoint, then the controller follows
+            // it into CC and back to CV as the load changes. BTN1 switches to a
+            // forced CV (over-current-armed) mode instead. `Off` is reserved for
             // the sweep/service paths that deliberately park the stage.
             mode: SupplyMode::Cv,
+            cv_force: false,
             enabled: false,
             pd_park: false,
             v_set_mv: 30_000,
@@ -726,6 +789,17 @@ pub struct UiState {
     pub vset_mode: bool,
     pub pd_profile_index: u8,
     pub encoder_step_mode: StepMode,
+    /// Debug display override, toggled by holding BTN3 for
+    /// [`crate::board::BTN3_LONG_PRESS_MS`]: show the analog readings the MCU
+    /// has instead of the INA228s — Vin from the PA7 divider, Vout from the PA0
+    /// divider, Iout from ISMON, and their product. The output INA228 U12 is
+    /// bypassed for Vout/Iout/Pout; the input INA228 U9 is bypassed for Vin.
+    /// The header's source badge reads `ADC` while it is set.
+    ///
+    /// Display only — control, protection and logging keep using the same
+    /// telemetry fields they always do. `Iin` has no analog input-current path,
+    /// so it (and the derived efficiency) stay INA-based.
+    pub adc_display: bool,
     /// Selected row in the fullscreen CFG list.
     pub cfg_index: u8,
     /// First CFG row currently visible (viewport top); keeps the highlight in
@@ -741,6 +815,7 @@ impl Default for UiState {
             vset_mode: false,
             pd_profile_index: 0,
             encoder_step_mode: StepMode::Fine,
+            adc_display: false,
             cfg_index: 0,
             cfg_scroll: 0,
         }
