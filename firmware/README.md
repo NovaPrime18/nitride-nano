@@ -445,6 +445,22 @@ rev3 ramp stage and latch `OUTPUT FAIL`. The current setpoint spans
 365 mA loop offset); the I-LIM badge shows which sense range is actually in force
 and appends `*` when the setpoint wants the other one.
 
+When the output setpoint lands in the LT8390A's 4-switch buck-boost band
+(`0.70 < VIN/VSET < 1.35` — the same window Auto-tracking treats as unclean, set
+from the datasheet *exit* thresholds: 1.33 / 0.75 typ, 1.35 / 0.73 hard), the
+readout it drives blinks in inverse video at 1 Hz: the `Vout` value while the
+stage is regulating, the `Vout` header before that (a parked output reads 0.000 V
+and flashing that looks like a fault), and the `SET` number while either V-SET
+route is editing it. The window is deliberately wider than the 1.25 / 0.85
+*entry* thresholds: the part is hysteretic, a worst-case one only leaves at
+1.35 / 0.73, and bench data agrees — 40 V → 30 V (`VIN/VOUT` = 1.333) still
+costs ~3 W at no load. Nothing is added to the layout — the panel has no spare
+room. The rail used for the test is the committed PD rail when one exists,
+otherwise the measured input, and the warning is suppressed while a CFG sweep
+drives the setpoint itself. See
+[analysis/48V-input-57V-output.md](analysis/48V-input-57V-output.md) for where
+the thresholds come from.
+
 Setpoint readouts use one fractional digit (`SET 30.0V`); the measurement columns
 keep three (`12.000 V`).
 

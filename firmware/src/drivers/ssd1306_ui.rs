@@ -47,13 +47,26 @@
 //! panel. Setpoint readouts (`v_set`, `i_set`) use one fractional digit;
 //! measurement channels keep three.
 //!
+//! # The 4-switch notifier
+//!
+//! When the output setpoint puts the LT8390A in its buck-boost band
+//! ([`AppState::vset_in_four_switch_band`]), the readout that setpoint drives is
+//! drawn in inverse video for half of a 1 Hz cycle: the `Vout` value on the
+//! power screen (or its header while the stage is parked and that value is still
+//! 0.000 V), or the `SET` value on the two V-SET routes (which is the field
+//! being turned). It adds no element and no pixels — the panel has no spare room
+//! — and inverse video is already the menu idiom for "this one". The blink is
+//! what separates a warning from a selection, and it also keeps the flag
+//! unambiguous while the output is parked. A CFG sweep drives the setpoint
+//! itself, so the notifier is suppressed for its duration.
+//!
 //! NOTE: uses `draw_line(x0, y0, x1, y1)` for horizontal and vertical rules.
 
 use core::fmt::Write as _;
 
 use embassy_stm32::i2c::{I2c, Master};
 use embassy_stm32::mode::Async;
-use embassy_time::{Duration, Timer};
+use embassy_time::{Duration, Instant, Timer};
 
 use crate::board::{
     IOUT_MAX_MA,
@@ -180,6 +193,27 @@ const IIN_RANGE: (u32, u32) = (0, IOUT_MAX_MA);
 
 const SSD1306_POWER_ON_DELAY_MS: u64 = 50;
 
+// ── 4-switch notifier ────────────────────────────────────────────────────────
+//
+// When the output setpoint sits in the LT8390A's 4-switch buck-boost band, the
+// reading it drives is drawn in inverse video, toggling on and off on a 1 Hz
+// square wave. That is one element, on a screen that already has no spare room:
+// the `Vout` value on the power screen, or the `SET` value on the two V-SET
+// routes (which is the field the user is actually turning).
+//
+// Inverse video alone would be easy to mistake for the menus' "selected" look,
+// and it would be ambiguous when the output is parked; the blink separates it
+// from both. The phase comes from the monotonic clock, so the composer needs no
+// state of its own and every redraw lands on the same half-cycle.
+
+/// Half-period of the notifier blink: 500 ms on, 500 ms off (1 Hz).
+const NOTIFIER_BLINK_MS: u64 = 500;
+
+/// True during the inverted half of the notifier's 1 Hz blink.
+fn notifier_blink_high() -> bool {
+    (Instant::now().as_millis() / NOTIFIER_BLINK_MS) % 2 == 1
+}
+
 // ── Public type ───────────────────────────────────────────────────────────────
 
 /// Screen composer for the bench supply UI. Owns the framebuffer driver and
@@ -235,11 +269,18 @@ impl Ssd1306Ui {
         i2c: &mut I2c<'_, Async, Master>,
         app: &AppState,
     ) -> Result<(), ()> {
+        // One band test and one phase per frame, shared by the telemetry and
+        // status draws below, so the two cannot disagree inside a frame. A CFG
+        // sweep drives the setpoint itself (and owns the status line while it
+        // does), so it is not the moment to flash the warning.
+        let notifier = app.sweep.phase == SweepPhase::Off
+            && app.vset_in_four_switch_band()
+            && notifier_blink_high();
         // No clear() — only dirty pages are flushed at the end.
         self.draw_header(app);
-        self.draw_telemetry(app);
+        self.draw_telemetry(app, notifier);
         self.draw_power_bar(app);
-        self.draw_status_bar(app);
+        self.draw_status_bar(app, notifier);
         self.display.flush_partial(i2c).await
     }
 
@@ -302,11 +343,20 @@ impl Ssd1306Ui {
 
     /// The two telemetry groups: `Vin | Iin` on one line with a bar each, then
     /// the `Vout | Iout | Pout` triple as header/value/bar columns.
-    fn draw_telemetry(&mut self, app: &AppState) {
+    ///
+    /// `notifier` is the 4-switch warning state for this frame (already gated by
+    /// the blink); it highlights the Vout column unless a V-SET field is on
+    /// screen, because that field carries the warning instead. Which part of the
+    /// column it highlights depends on whether the reading means anything yet:
+    /// the value while the stage is regulating, its header before that (a parked
+    /// output reads 0.000 V, and flashing that looks like a fault).
+    fn draw_telemetry(&mut self, app: &AppState, notifier: bool) {
+        let warn_vout = notifier && !app.editing_vset();
+        let reading_live = app.supply.stage.is_regulating();
         self.draw_input_values(app);
         self.draw_input_bars(app);
-        self.draw_output_header(app);
-        self.draw_output_values(app);
+        self.draw_output_header(app, warn_vout && !reading_live);
+        self.draw_output_values(app, warn_vout && reading_live);
         self.draw_output_bars(app);
     }
 
@@ -417,8 +467,23 @@ impl Ssd1306Ui {
     /// `held` outlasts `ok` by [`crate::board::INA228_DISPLAY_HOLD_MS`] of failed
     /// reads, so a short burst of bus errors no longer flips a healthy monitor to
     /// `ADC` and back.
-    fn draw_output_header(&mut self, app: &AppState) {
-        self.display.draw_str(OUT_COL0_LEFT, ROW_OUT_LABELS, "Vout");
+    ///
+    /// `invert_vout` is the 4-switch notifier's parked-output form: the `Vout`
+    /// header itself is drawn in inverse video instead of the (0.000 V) reading.
+    fn draw_output_header(&mut self, app: &AppState, invert_vout: bool) {
+        // Cleared first: the notifier may have left the header's inverse block
+        // lit, and `draw_str` only ever sets pixels.
+        self.display
+            .fill_rect(OUT_COL0_LEFT, ROW_OUT_LABELS, 4 * FONT_W, 8);
+        if invert_vout {
+            self.display
+                .fill_rect_on(OUT_COL0_LEFT, ROW_OUT_LABELS, 4 * FONT_W, 7);
+            self.display
+                .draw_str_inverted(OUT_COL0_LEFT, ROW_OUT_LABELS, "Vout");
+        } else {
+            self.display
+                .draw_str(OUT_COL0_LEFT, ROW_OUT_LABELS, "Vout");
+        }
         self.display.draw_str(OUT_COL1_LEFT, ROW_OUT_LABELS, "Iout");
         self.display.draw_str(OUT_COL2_LEFT, ROW_OUT_LABELS, "Pout");
         // 3 chars right-justified in the Pout column (86..128), clear of "Pout".
@@ -434,7 +499,7 @@ impl Ssd1306Ui {
     }
 
     /// Output readings right-justified directly beneath their headers.
-    fn draw_output_values(&mut self, app: &AppState) {
+    fn draw_output_values(&mut self, app: &AppState, invert_vout: bool) {
         draw_column_value(
             &mut self.display,
             OUT_COL0_LEFT,
@@ -442,6 +507,7 @@ impl Ssd1306Ui {
             ROW_OUT_VALUES,
             app.screen_vout_mv(),
             "V",
+            invert_vout,
         );
         draw_column_value(
             &mut self.display,
@@ -450,6 +516,7 @@ impl Ssd1306Ui {
             ROW_OUT_VALUES,
             app.screen_iout_ma(),
             "A",
+            false,
         );
         draw_column_value(
             &mut self.display,
@@ -458,6 +525,7 @@ impl Ssd1306Ui {
             ROW_OUT_VALUES,
             app.screen_pout_mw(),
             "W",
+            false,
         );
     }
 
@@ -508,7 +576,12 @@ impl Ssd1306Ui {
     /// Bottom row: active screen name on the left, then the setpoint (V-SET or
     /// I-LIM, including Main in VSET mode) or the efficiency readout (bare Main)
     /// on the right.
-    fn draw_status_bar(&mut self, app: &AppState) {
+    ///
+    /// `notifier` is the 4-switch warning state for this frame. It highlights the
+    /// voltage setpoint — the field being turned — on both V-SET routes; a
+    /// current setpoint is never highlighted, because the warning is about the
+    /// output voltage.
+    fn draw_status_bar(&mut self, app: &AppState, notifier: bool) {
         // A CFG sweep owns the whole bottom line while armed/running/done.
         if app.sweep.phase != SweepPhase::Off {
             self.draw_sweep_status(app);
@@ -544,16 +617,22 @@ impl Ssd1306Ui {
         self.display.draw_str(FONT_W, ROW_STATUS, tag);
 
         match app.ui.screen {
-            MenuScreen::CvSetpoint => {
-                draw_setpoint_right(&mut self.display, app.supply.v_set_mv, Unit::Voltage)
-            }
+            MenuScreen::CvSetpoint => draw_setpoint_right(
+                &mut self.display,
+                app.supply.v_set_mv,
+                Unit::Voltage,
+                notifier,
+            ),
             MenuScreen::CcLimit => {
                 self.draw_cc_range_badge(app);
-                draw_setpoint_right(&mut self.display, app.supply.i_set_ma, Unit::Current)
+                draw_setpoint_right(&mut self.display, app.supply.i_set_ma, Unit::Current, false)
             }
-            MenuScreen::Main if app.ui.vset_mode => {
-                draw_setpoint_right(&mut self.display, app.supply.v_set_mv, Unit::Voltage)
-            }
+            MenuScreen::Main if app.ui.vset_mode => draw_setpoint_right(
+                &mut self.display,
+                app.supply.v_set_mv,
+                Unit::Voltage,
+                notifier,
+            ),
             MenuScreen::Main => self.draw_efficiency(app),
             _ => {}
         }
@@ -1059,6 +1138,12 @@ impl Unit {
 /// "Vout"        header, drawn separately on ROW_OUT_LABELS at x0
 /// "  5.000 V"   this function, on ROW_OUT_VALUES, right-justified to `right`
 /// ```
+///
+/// `invert` draws the value + unit in inverse video on a lit block of exactly
+/// its own width — the same idiom the menus use for a selected row. Only the
+/// text block is lit (not the whole column), so the digits stay readable and
+/// the bar below keeps its own outline. The caller clears the field first
+/// either way, so a shrink or a blink-off cannot leave pixels behind.
 fn draw_column_value(
     d: &mut Ssd1306,
     x0: u8,
@@ -1066,6 +1151,7 @@ fn draw_column_value(
     y: u8,
     millivalue: u32,
     unit: &str,
+    invert: bool,
 ) {
     // Clear the field first: readings are right-justified, so a shorter string
     // would otherwise leave the previous leftmost digit lit (partial refresh
@@ -1076,8 +1162,15 @@ fn draw_column_value(
     let value = fmt_value(&mut buf, millivalue);
     let total_w = (value.len() + unit.len()) as u8 * FONT_W;
     let x = right.saturating_sub(total_w);
-    d.draw_str(x, y, value);
-    d.draw_str(x + value.len() as u8 * FONT_W, y, unit);
+    if invert {
+        // Glyph row only (7 px): the 8th row of the cell is the gap to the bar.
+        d.fill_rect_on(x, y, total_w, 7);
+        d.draw_str_inverted(x, y, value);
+        d.draw_str_inverted(x + value.len() as u8 * FONT_W, y, unit);
+    } else {
+        d.draw_str(x, y, value);
+        d.draw_str(x + value.len() as u8 * FONT_W, y, unit);
+    }
 }
 
 /// Draw a bordered horizontal bar graph spanning `left..=right` (inclusive
@@ -1147,7 +1240,11 @@ fn draw_str_right(d: &mut Ssd1306, y: u8, s: &str) {
 /// Setpoints are shown with a single fractional digit (`fmt_decimal_1`) — enough
 /// to see a 100 mV / 100 mA step move, without the three-decimal clutter the
 /// measurement channels need. Example: `"SET 30.0V"` flush with the right edge.
-fn draw_setpoint_right(d: &mut Ssd1306, millivalue: u32, unit: Unit) {
+///
+/// `invert` highlights the number and its unit (not the `SET ` caption) — this
+/// is the 4-switch warning on the V-SET routes, where the field the user is
+/// turning is the thing that has to draw the eye.
+fn draw_setpoint_right(d: &mut Ssd1306, millivalue: u32, unit: Unit, invert: bool) {
     const PREFIX: &str = "SET ";
     // Widest possible "SET " + value + unit field: 4 + "10000.0" + 1 = 12 chars.
     const FIELD_W: u8 = 12 * FONT_W;
@@ -1157,18 +1254,27 @@ fn draw_setpoint_right(d: &mut Ssd1306, millivalue: u32, unit: Unit) {
 
     let total_w = (PREFIX.len() + val.len() + sym.len()) as u8 * FONT_W;
     let x = DISPLAY_W.saturating_sub(total_w);
+    let value_x = x + PREFIX.len() as u8 * FONT_W;
 
     // Clear the fixed right-hand field first so a shrinking setpoint can't leave
     // parts of the previous one lit.
     d.fill_rect(DISPLAY_W - FIELD_W, ROW_STATUS, FIELD_W, 8);
 
     d.draw_str(x, ROW_STATUS, PREFIX);
-    d.draw_str(x + PREFIX.len() as u8 * FONT_W, ROW_STATUS, val);
-    d.draw_str(
-        x + (PREFIX.len() + val.len()) as u8 * FONT_W,
-        ROW_STATUS,
-        sym,
-    );
+    if invert {
+        // Number + unit only, in inverse video; glyph row (7 px) tall.
+        d.fill_rect_on(
+            value_x,
+            ROW_STATUS,
+            (val.len() + sym.len()) as u8 * FONT_W,
+            7,
+        );
+        d.draw_str_inverted(value_x, ROW_STATUS, val);
+        d.draw_str_inverted(value_x + val.len() as u8 * FONT_W, ROW_STATUS, sym);
+    } else {
+        d.draw_str(value_x, ROW_STATUS, val);
+        d.draw_str(value_x + val.len() as u8 * FONT_W, ROW_STATUS, sym);
+    }
 }
 
 // ── Number formatting ─────────────────────────────────────────────────────────

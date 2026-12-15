@@ -12433,7 +12433,7 @@
 				)
 			)
 		)
-		(property "Value" "1.5"
+		(property "Value" "3"
 			(at 268.986 163.068 90)
 			(show_name no)
 			(do_not_autoplace no)
@@ -12476,7 +12476,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C25148"
+		(property "LCSC" ""
 			(at 266.7 160.02 0)
 			(hide yes)
 			(show_name no)
@@ -15067,7 +15067,7 @@
 				)
 			)
 		)
-		(property "Value" "0"
+		(property "Value" "3"
 			(at 175.26 163.83 90)
 			(show_name no)
 			(do_not_autoplace no)
@@ -15110,7 +15110,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C17168"
+		(property "LCSC" ""
 			(at 175.26 161.29 0)
 			(hide yes)
 			(show_name no)
@@ -15965,7 +15965,7 @@
 				)
 			)
 		)
-		(property "Value" "0"
+		(property "Value" "3"
 			(at 176.53 135.89 90)
 			(show_name no)
 			(do_not_autoplace no)
@@ -16008,7 +16008,7 @@
 				)
 			)
 		)
-		(property "JLC" "C17168"
+		(property "JLC" ""
 			(at 176.53 138.43 90)
 			(hide yes)
 			(show_name no)
@@ -16019,7 +16019,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C17168"
+		(property "LCSC" ""
 			(at 176.53 138.43 0)
 			(hide yes)
 			(show_name no)
@@ -16955,7 +16955,7 @@
 				)
 			)
 		)
-		(property "Value" "0"
+		(property "Value" "3"
 			(at 270.002 140.716 90)
 			(show_name no)
 			(do_not_autoplace no)
@@ -16998,7 +16998,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C17168"
+		(property "LCSC" ""
 			(at 266.7 133.35 0)
 			(hide yes)
 			(show_name no)

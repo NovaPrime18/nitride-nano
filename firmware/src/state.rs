@@ -624,6 +624,46 @@ impl AppState {
         }
     }
 
+    /// True while a voltage setpoint is being edited.
+    ///
+    /// The dedicated `CvSetpoint` screen and Main's VSET mode render the same
+    /// field and must behave identically; this is their shared predicate.
+    pub fn editing_vset(&self) -> bool {
+        self.ui.screen == MenuScreen::CvSetpoint
+            || (self.ui.screen == MenuScreen::Main && self.ui.vset_mode)
+    }
+
+    /// The input rail the LT8390A is actually working from.
+    ///
+    /// The committed PD rail when one has been negotiated, otherwise the
+    /// measured input bus (an XT90/DC feed, or no source at all — in which case
+    /// the caller's band test sees 0 V and stays quiet). Using the negotiated
+    /// rail rather than `screen_vin_mv()` keeps the notifier steady while the
+    /// source re-rates: during a renegotiation the measured bus can dip to 5 V,
+    /// which would otherwise flash a warning on and off.
+    pub fn rail_in_force_mv(&self) -> u32 {
+        if self.pd_control.target_mv > 0 {
+            self.pd_control.target_mv
+        } else {
+            self.screen_vin_mv()
+        }
+    }
+
+    /// Is the configured output setpoint sitting in the LT8390A's 4-switch
+    /// buck-boost band?
+    ///
+    /// Drives the OLED notifier. The test is against the *setpoint* (what the
+    /// user asked for), not the live reading, so the warning is already there
+    /// while the output is parked and before it is enabled. The edges are the
+    /// same ones Auto-tracking uses to pick a rail, so the panel and the chooser
+    /// agree; see [`crate::pd::auto_track::in_four_switch_band`].
+    pub fn vset_in_four_switch_band(&self) -> bool {
+        crate::pd::auto_track::in_four_switch_band(
+            self.rail_in_force_mv(),
+            self.supply.v_set_mv,
+        )
+    }
+
     /// Is anything on the USB-PD bus answering?
     ///
     /// Historically this meant "USB-C VBUS is present": the PD bus

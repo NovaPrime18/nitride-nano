@@ -5,8 +5,9 @@ This checks the shipped source, not a transcription: every assertion below is
 run against numbers read from the Rust file.
 """
 import re
+from pathlib import Path
 
-SRC = "/home/tj/nitride-nano/firmware/src/drivers/ssd1306_ui.rs"
+SRC = Path(__file__).resolve().parents[2] / "src/drivers/ssd1306_ui.rs"
 FONT_W = 6
 
 text = open(SRC).read()
@@ -189,6 +190,23 @@ need(ranges.get("IIN_RANGE") == (0, BOARD["IOUT_MAX_MA"]),
      f"IIN_RANGE {ranges.get('IIN_RANGE')}")
 need(ranges.get("POUT_RANGE") == (0, BOARD["POWER_MAX_MW"]),
      f"POUT_RANGE {ranges.get('POUT_RANGE')}")
+
+# ── 4-switch notifier blocks ─────────────────────────────────────────────────
+print("\n-- 4-switch notifier --")
+# Both notifier blocks are 7 px tall (the glyph row), drawn in inverse video.
+# They must clear the element below and keep the panel's last row clear.
+need(c("ROW_OUT_VALUES") + 7 <= c("ROW_OUT_BARS") + 1,
+     f"Vout highlight (ends {c('ROW_OUT_VALUES') + 6}) leaves row 47 clear above "
+     f"the output bars (top border {c('ROW_OUT_BARS') + 1})")
+need(c("OUT_COL0_RIGHT") <= c("OUT_COL1_LEFT"),
+     "Vout highlight cannot reach into the Iout column")
+need(c("ROW_STATUS") + 7 <= 63,
+     f"setpoint highlight (ends {c('ROW_STATUS') + 6}) leaves the last panel row clear")
+# ">V-SET" is the widest tag that can carry the highlight. The SET field is
+# right-aligned and cleared from a fixed 12-cell block, so the tag and the
+# highlighted number can never meet.
+need(len(">V-SET") * FONT_W <= 128 - 12 * FONT_W,
+     "'>V-SET' tag ends before the right-aligned SET field's clear block")
 
 print("\n-- mock render matches shipped constants --")
 # candidates.py draws candidate A with these literals; if the Rust constants

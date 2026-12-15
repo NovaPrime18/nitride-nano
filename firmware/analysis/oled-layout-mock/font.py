@@ -1,8 +1,9 @@
 """Extract the real 5x7 font from the firmware's ssd1306.rs and provide a
 bit-accurate software renderer for the 128x64 panel."""
 import re
+from pathlib import Path
 
-SRC = "/home/tj/nitride-nano/firmware/src/drivers/ssd1306.rs"
+SRC = Path(__file__).resolve().parents[2] / "src/drivers/ssd1306.rs"
 
 
 def load_font():

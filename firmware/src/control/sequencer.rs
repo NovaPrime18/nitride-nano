@@ -149,10 +149,10 @@ impl Stage {
     /// True while the converter may be regulating, i.e. the user setpoint (rather
     /// than the cold-start floor) governs the CC DAC.
     ///
-    /// Not called: [`Outputs::cc_startup_clamp`] carries the same bit to the
-    /// caller, which is the interface `control::supply` actually uses. Kept as
-    /// the readable statement of what the stages mean.
-    #[allow(dead_code)]
+    /// [`Outputs::cc_startup_clamp`] carries the same bit for the control loop;
+    /// the OLED uses this form to decide whether its Vout reading is meaningful
+    /// yet (the 4-switch notifier highlights the header, not the value, before
+    /// then).
     pub fn is_regulating(self) -> bool {
         matches!(self, Stage::Running)
     }

@@ -109,10 +109,14 @@ fn rail_mw(cap: &SourceCapability) -> u64 {
     cap.voltage_mv as u64 * cap.max_current_ma as u64 / 1000
 }
 
-/// The rail's operating region for a given output setpoint, assuming it is
-/// eligible (outside the 4-switch band).
-fn classify(cap: &SourceCapability, v_set_mv: u32) -> RailRegion {
-    let v100 = cap.voltage_mv as u64 * 100;
+/// The region the LT8390A runs in for `vin_mv` against an output setpoint.
+///
+/// [`RailRegion::FallbackPower`] is the in-between answer — the pair does not
+/// clear the 4-switch buck-boost band by the margin Auto-tracking requires — so
+/// this one function defines "clean rail" for both the chooser (`classify`)
+/// and the OLED notifier ([`in_four_switch_band`]).
+pub fn region_for(vin_mv: u32, v_set_mv: u32) -> RailRegion {
+    let v100 = vin_mv as u64 * 100;
     let target = v_set_mv as u64;
     if v100 >= target * board::AUTO_TRACK_BUCK_MIN_RATIO_PCT as u64 {
         RailRegion::Buck
@@ -123,8 +127,37 @@ fn classify(cap: &SourceCapability, v_set_mv: u32) -> RailRegion {
     }
 }
 
+/// The rail's operating region for a given output setpoint.
+fn classify(cap: &SourceCapability, v_set_mv: u32) -> RailRegion {
+    region_for(cap.voltage_mv, v_set_mv)
+}
+
 fn current_ma(cap: &SourceCapability) -> u32 {
     cap.max_current_ma.min(board::IOUT_MAX_MA)
+}
+
+/// Is the LT8390A in its 4-switch buck-boost band for this input/output pair?
+///
+/// True unless the pair clears the band by the margin Auto-tracking requires
+/// (`0.70 < VIN/VOUT < 1.35`, [`board::AUTO_TRACK_BUCK_MIN_RATIO_PCT`] /
+/// [`board::AUTO_TRACK_BOOST_MAX_RATIO_PCT`]). Those are the datasheet **exit**
+/// thresholds — typ 1.33 / 0.75, with the hard ends of the part spread at
+/// 1.35 / 0.73 — not the 1.25 / 0.85 entry thresholds, because the part is
+/// hysteretic: a board that entered buck-boost on the way up stays there until
+/// it clears the wider window, and a worst-case part only leaves at 1.35 / 0.73.
+///
+/// The bench agrees that the narrow entry window is too optimistic: 40 V → 30 V
+/// (`VIN/VOUT` = 1.333) still costs ~3 W at no load. So the notifier uses the
+/// same window the rail chooser uses, and the panel never disagrees with
+/// Auto-tracking about which rails are clean.
+///
+/// Either voltage being zero (output parked with no input, or a setpoint of 0)
+/// is "not in the band" — there is nothing to convert.
+pub fn in_four_switch_band(vin_mv: u32, vout_mv: u32) -> bool {
+    if vin_mv == 0 || vout_mv == 0 {
+        return false;
+    }
+    matches!(region_for(vin_mv, vout_mv), RailRegion::FallbackPower)
 }
 
 /// True for the fixed supply PDOs Auto-tracking may request directly.

@@ -824,14 +824,22 @@ pub const fn ina228_shunt_cal(mohm: u32) -> u16 {
 pub const INA228_IN_SHUNT_CAL: u16 = ina228_shunt_cal(INA228_IN_SHUNT_MOHM);
 pub const INA228_OUT_SHUNT_CAL: u16 = ina228_shunt_cal(INA228_OUT_SHUNT_MOHM);
 
-/// Auto-tracking PD rail selection.
+/// Auto-tracking PD rail selection, and the OLED 4-switch notifier.
 ///
 /// The LT8390A only leaves its 4-switch buck-boost region when `VIN/VOUT` is at
 /// least ~1.33 (clean buck) or at most ~0.75 (clean boost); the peak-buck/peak-
-/// boost crossover sits at 0.98–1.04. These percentages add a small guard band
-/// on top of the datasheet typical thresholds. They are the tuning knobs for
-/// the bench efficiency sweep: lower them to allow rails closer to the
-/// transition, raise them for more margin.
+/// boost crossover sits at 0.98–1.04. Those are typical *exit* thresholds and
+/// move with the part: the datasheet spread is 1.31–1.35 to leave for buck and
+/// 0.73–0.77 to leave for boost. These percentages take the hard end of each
+/// (1.35, and 0.70 — a little past the 0.73), so a rail this code calls clean is
+/// clean on any part. They are the tuning knobs for the bench efficiency sweep:
+/// lower them to allow rails closer to the transition, raise them for margin.
+///
+/// The same two constants define [`crate::pd::auto_track::in_four_switch_band`],
+/// the OLED's "your setpoint is in the lossy band" warning, so the panel and the
+/// chooser can never disagree about which rails are clean. Bench data (40 V →
+/// 30 V at `VIN/VOUT` = 1.333 costs ~3 W at no load) is why the notifier does
+/// not use the narrower 1.25 / 0.85 *entry* thresholds.
 pub const AUTO_TRACK_BUCK_MIN_RATIO_PCT: u32 = 135;
 pub const AUTO_TRACK_BOOST_MAX_RATIO_PCT: u32 = 70;
 /// Delivered-power headroom required of a candidate rail before it is accepted
